@@ -1,3 +1,4 @@
+import jwt from '@fastify/jwt';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import Fastify, { type FastifyError } from 'fastify';
@@ -6,8 +7,12 @@ import {
   type ZodTypeProvider,
 } from 'fastify-type-provider-zod';
 import { z } from 'zod';
+import { config } from './config.ts';
 import { AppError } from './errors.ts';
 import { checkHealth } from './health.ts';
+import { authRoutes } from './routes/auth.ts';
+import { evalRoutes } from './routes/eval.ts';
+import { orderRoutes } from './routes/orders.ts';
 
 /** Builds the app without listening on a port, so tests can call it directly. */
 export async function buildApp({ logger = true } = {}) {
@@ -21,7 +26,7 @@ export async function buildApp({ logger = true } = {}) {
       return reply.code(err.status).send({ error: { code: err.code, message: err.message, details: err.details } });
     }
     if (hasZodFastifySchemaValidationErrors(err)) {
-      const details = err.validation.map((v) => ({ path: v.instancePath, message: v.message }));
+      const details = err.validation.map((v) => ({ path: `${err.validationContext ?? 'body'}${v.instancePath}`, message: v.message }));
       return reply.code(400).send({ error: { code: 'VALIDATION_ERROR', message: 'Request is not valid', details } });
     }
     const status = 'statusCode' in err ? err.statusCode ?? 500 : 500;
@@ -34,8 +39,16 @@ export async function buildApp({ logger = true } = {}) {
   app.setNotFoundHandler((req, reply) =>
     reply.code(404).send({ error: { code: 'NOT_FOUND', message: `No route for ${req.method} ${req.url}` } }));
 
+  await app.register(jwt, {
+    secret: config.JWT_SECRET,
+    sign: { algorithm: 'HS256', expiresIn: '24h' },
+    verify: { algorithms: ['HS256'] }, // never trust the algorithm named inside the token
+  });
   await app.register(swagger, {
-    openapi: { info: { title: 'Tomato Live', description: 'Order dispatch and live tracking', version: '0.1.0' } },
+    openapi: {
+      info: { title: 'Tomato Live', description: 'Order dispatch and live tracking', version: '0.1.0' },
+      components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } } },
+    },
     transform: jsonSchemaTransform,
   });
   await app.register(swaggerUi, { routePrefix: '/docs' });
@@ -50,6 +63,10 @@ export async function buildApp({ logger = true } = {}) {
     const ok = result.postgres === 'up' && result.redis === 'up';
     return reply.code(ok ? 200 : 503).send(result);
   });
+
+  await app.register(authRoutes);
+  await app.register(orderRoutes);
+  if (config.EVAL_HOOKS) await app.register(evalRoutes);
 
   return app;
 }

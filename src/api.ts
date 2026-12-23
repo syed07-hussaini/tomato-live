@@ -1,4 +1,5 @@
 import { buildApp } from './app.ts';
+import { seedAdmin } from './auth.ts';
 import { config } from './config.ts';
 import { pool } from './db.ts';
 import { migrate } from './migrate.ts';
@@ -6,6 +7,7 @@ import { redis } from './redis.ts';
 import { onShutdown } from './shutdown.ts';
 
 await migrate();
+await seedAdmin();
 const app = await buildApp();
 onShutdown(async () => {
   await app.close();

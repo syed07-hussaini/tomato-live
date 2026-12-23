@@ -6,6 +6,12 @@ const schema = z.object({
   DATABASE_URL: z.string().min(1),
   REDIS_URL: z.string().min(1),
   PORT: z.coerce.number().int().default(3000),
+  JWT_SECRET: z.string().min(32, 'must be at least 32 characters; see .env.example'),
+  // Test hooks hand out tokens to anyone who asks, so they stay off unless switched on.
+  EVAL_HOOKS: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+  // Optional: creates the first admin at startup. Nobody can register as admin.
+  ADMIN_EMAIL: z.email().toLowerCase().optional(),
+  ADMIN_PASSWORD: z.string().min(12).optional(),
 });
 
 const parsed = schema.safeParse(process.env);
