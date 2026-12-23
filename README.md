@@ -2,7 +2,9 @@
 
 Order dispatch and live tracking backend: Node + TypeScript, Fastify, Postgres, Redis.
 
-Status: login, roles, orders and idempotency work. Payments, locations, dispatch, tracking and AI support are not built yet.
+Live: https://tomato-live-production-b4499c05.up.railway.app ([docs](https://tomato-live-production-b4499c05.up.railway.app/docs), [health](https://tomato-live-production-b4499c05.up.railway.app/health))
+
+Status: login, roles, orders, idempotency and payments work. Locations, dispatch, tracking and AI support are not built yet.
 
 ## Run it locally
 
@@ -31,6 +33,8 @@ One Docker image runs as two processes.
 | `src/auth.ts` | Password hashing, tokens, `requireRole` |
 | `src/order-state.ts` | The table of legal status moves |
 | `src/orders.ts` | Create, read and move orders |
+| `src/webhook-signature.ts` | Signs and verifies payment messages |
+| `src/payments.ts` | Applies a verified payment once |
 | `src/routes/` | HTTP routes and their schemas |
 | `src/db.ts` | Postgres pool and `withTransaction` |
 | `src/redis.ts` | Redis connection |
@@ -46,3 +50,11 @@ Every error has the shape `{ "error": { "code", "message", "details"? } }`.
 `POST /api/orders` needs an `Idempotency-Key` header: first request 201, repeat 200 with the same order, same key with a different body 422.
 
 Known limit: there is no menu, so item prices come from the client. A real shop would look prices up on the server.
+
+## Payments
+
+`POST /api/payments/webhook` accepts `payment.succeeded` events signed with `PAYMENT_WEBHOOK_SECRET`. A missing, wrong or older than 5 minutes signature gets 401. A repeated event id gets 200 and changes nothing. The amount must equal the order total (rupees).
+
+Payment does not accept the order by itself: it allows the restaurant to accept it. Paying a cancelled order marks it `REFUND_DUE`; actually sending refunds is out of scope.
+
+To play the provider locally: `npm run pay -- <order id> <amount>`.

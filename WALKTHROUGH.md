@@ -35,3 +35,21 @@
 **The restaurant accepts while the customer cancels. What happens?** `SELECT ... FOR UPDATE` locks the order row. One request goes first; the other waits, then sees the new status, finds its move illegal and gets 409. The test runs this race 15 times.
 
 **Why is money stored as whole paise?** Floats are inexact: 0.1 + 0.2 is not 0.3. Integers are exact.
+
+## M6: payments
+
+**Anyone can call the webhook URL. How do you know it is the provider?** The provider and we share a secret. They compute an HMAC of the time and the body with it, and we compute the same. Without the secret nobody can produce a matching signature.
+
+**Why use the raw body?** The signature covers the exact bytes. Parsing JSON and writing it again can change spaces or key order, and then a genuine signature would fail.
+
+**An attacker records a real message and sends it again. What happens?** After 5 minutes the timestamp is too old: 401. Within 5 minutes the event id is already stored, so we answer 200 and change nothing. They cannot refresh the timestamp, because it is part of what is signed.
+
+**Why 200 for a repeat, not an error?** Providers resend when they don't hear back. An error would make them keep retrying something we already handled.
+
+**Two copies arrive at the same moment?** Both lock the order row, so they run one after the other. The second finds the event id already stored.
+
+**What if the server crashes halfway?** Storing the event and marking the order paid are one transaction. Either both happened or neither did, so the provider's retry is safe.
+
+**Why `timingSafeEqual` and not `===`?** `===` stops at the first wrong character, so response time hints at how much was right.
+
+**The customer cancels just as the payment lands?** The row lock puts them in order. Either way the result is a cancelled order marked REFUND_DUE. The test runs this race 15 times.

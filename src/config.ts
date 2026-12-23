@@ -7,6 +7,8 @@ const schema = z.object({
   REDIS_URL: z.string().min(1),
   PORT: z.coerce.number().int().default(3000),
   JWT_SECRET: z.string().min(32, 'must be at least 32 characters; see .env.example'),
+  // Shared with the payment provider. Without it the webhook answers 503 and accepts nothing.
+  PAYMENT_WEBHOOK_SECRET: z.string().min(16).optional(),
   // Test hooks hand out tokens to anyone who asks, so they stay off unless switched on.
   EVAL_HOOKS: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
   // Optional: creates the first admin at startup. Nobody can register as admin.

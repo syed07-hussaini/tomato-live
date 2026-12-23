@@ -18,7 +18,7 @@ const order = (extra = {}) => ({ restaurant_id: restaurant.id, items: [{ name: '
 const place = (body: object = order(), key: string = crypto.randomUUID(), who = customer) =>
   t.call('POST', '/api/orders', who, body, { 'idempotency-key': key });
 const move = (id: string, status: string, who: Person) => t.call('POST', `/api/orders/${id}/status`, who, { status });
-/** Until M4 (dispatch) and M6 (payments) exist, tests set these two columns directly. */
+/** Shortcut: payments have their own tests, and riders are assigned by dispatch (M4). */
 const payAndAssign = (id: string) => pool.query(`UPDATE orders SET payment_status = 'PAID', rider_id = $2 WHERE id = $1`, [id, rider.id]);
 
 test('an order has id, status and an exact total', async () => {

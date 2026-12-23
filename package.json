@@ -11,6 +11,7 @@
     "api": "node --env-file-if-exists=.env src/api.ts",
     "worker": "node --env-file-if-exists=.env src/worker.ts",
     "migrate": "node --env-file-if-exists=.env src/migrate.ts",
+    "pay": "node --env-file-if-exists=.env scripts/mock-payment.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
