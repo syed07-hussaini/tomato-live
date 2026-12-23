@@ -67,3 +67,61 @@
 **A ping arrives exactly while the worker is removing that rider?** The removal is a Lua script, which Redis runs as one step. The ping is handled fully before it (rider stays) or fully after it (rider comes back online).
 
 **What if Redis loses its data?** Riders look offline for at most 5 seconds, until their next ping. Orders and payments are in Postgres and are not affected.
+
+## M4: dispatch
+
+The code is `src/offers.ts` (the rules) and `src/dispatch-queue.ts` (what triggers them).
+
+### The path of one order
+
+1. The restaurant sets READY. The API saves it, adds a job to the queue, and answers.
+2. The worker asks Redis for online riders within 5 km, nearest first.
+3. In one Postgres transaction it creates a 30 second offer and takes one of the rider's slots.
+4. Accept: the rider is assigned. Reject or timeout: the slot is freed and the next rider is asked.
+
+### Questions
+
+**How do you prevent two riders on one order?** Every change first locks the order row with `FOR UPDATE`, so changes to one order happen one at a time. Behind that, a partial unique index allows only one PENDING or ACCEPTED offer per order. If the code had a bug, the database would still refuse the second one.
+
+**How do you prevent a rider from getting more than they can carry?** `UPDATE riders SET load = load + 1 WHERE load < capacity` checks and adds in one step. When two dispatches want the last slot, the second waits for the first, sees the new load, and changes nothing. A CHECK rule (load between 0 and capacity) stands behind it.
+
+**Why reserve the slot at the offer and not at the accept?** Otherwise a rider with one free slot could hold five offers and accept them all. The cost: an ignored offer blocks a slot for up to 30 seconds.
+
+**What happens when a rider accepts after the timeout?** 409 OFFER_EXPIRED. The accept locks the order and offer, then compares `expires_at` with the database clock. It does not matter whether the timer job has run yet or whether another rider already has the offer.
+
+**Why `clock_timestamp()` and not `now()`?** In Postgres, `now()` is when the transaction started. An accept that waited behind a lock would look earlier than it is and slip past the deadline. A test covers exactly this.
+
+**What if a rider taps Accept twice?** The second request finds the offer already accepted and returns the same answer. Load does not change.
+
+**Can it deadlock?** A deadlock is a circle: A waits for B while B waits for A. We always lock order, then offer, then at most one rider. Whoever holds a rider never waits for anything else, so no circle can form.
+
+**Why is each rider tried in a separate transaction?** If an UPDATE waits for a rider and then finds them full, Postgres can keep that row locked. Trying a second rider while holding the first could make a circle. Rolling back releases it.
+
+**What if the worker crashes?** Halfway through a transaction: it rolls back as if it never started. After making an offer but before setting its timer: every 2 seconds a sweep closes overdue offers and dispatches READY orders that have no rider.
+
+**What if the API saves READY and dies before adding the job?** The same sweep finds the order. A database and a queue cannot be updated in one transaction, so the database is the truth and the queue is only a doorbell.
+
+**What if a job runs twice?** The second run sees a live offer and stops.
+
+**Why a queue if the sweep would find the order anyway?** Speed: the queue reacts at once, and the sweep is only the safety net.
+
+**No rider is free?** The order stays READY in Postgres and is retried every 2 seconds. The sweep takes the least recently tried orders first, so an order nobody can deliver does not block the others.
+
+**What is `load` exactly?** Pending offers plus assigned orders not yet delivered or cancelled. Every test in `dispatch.test.ts` ends by checking that against the real rows.
+
+| Event | load |
+|---|---|
+| Offer made | +1 |
+| Accepted, picked up | no change |
+| Rejected, expired, cancelled, delivered | -1 |
+
+### Concepts to learn from this module
+
+- **Row lock** (`FOR UPDATE`): others who want this row wait until I commit.
+- **Atomic update**: check and change in one statement, so nothing fits in between.
+- **Partial unique index**: a uniqueness rule for only some rows, here only live offers.
+- **Defence in depth**: the code prevents the mistake, and a database rule catches it if the code is wrong.
+- **Idempotent**: doing it twice has the same result as doing it once.
+- **At-least-once delivery**: a queue may repeat a job, so jobs must be idempotent.
+- **Source of truth**: Postgres decides, Redis helps it go fast.
+- **Mutation check**: break a protection on purpose and see that a test fails. We did this for six protections.

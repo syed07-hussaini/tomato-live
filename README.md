@@ -4,7 +4,7 @@ Order dispatch and live tracking backend: Node + TypeScript, Fastify, Postgres, 
 
 Live: https://tomato-live-production-b4499c05.up.railway.app ([docs](https://tomato-live-production-b4499c05.up.railway.app/docs), [health](https://tomato-live-production-b4499c05.up.railway.app/health))
 
-Status: login, roles, orders, idempotency, payments and rider locations work. Dispatch, tracking and AI support are not built yet.
+Status: login, roles, orders, idempotency, payments, rider locations and dispatch work. Tracking and AI support are not built yet.
 
 ## Run it locally
 
@@ -28,11 +28,13 @@ One Docker image runs as two processes.
 | File | Job |
 |---|---|
 | `src/api.ts` | Starts the HTTP API; applies database migrations first |
-| `src/worker.ts` | Background process: marks silent riders offline; dispatch will run here |
+| `src/worker.ts` | Background process: finds riders for orders, expires offers, marks silent riders offline |
 | `src/app.ts` | Routes, validation, error format, OpenAPI docs |
 | `src/auth.ts` | Password hashing, tokens, `requireRole` |
 | `src/order-state.ts` | The table of legal status moves |
 | `src/orders.ts` | Create, read and move orders |
+| `src/offers.ts` | Dispatch rules: offer, accept, reject, expire, and each rider's load |
+| `src/dispatch-queue.ts` | Queue, worker and recovery sweep around those rules |
 | `src/rider-locations.ts` | Rider positions in Redis: save, nearest, offline sweep |
 | `src/webhook-signature.ts` | Signs and verifies payment messages |
 | `src/payments.ts` | Applies a verified payment once |
@@ -65,3 +67,21 @@ To play the provider locally: `npm run pay -- <order id> <amount>`.
 `POST /api/riders/:id/location` with `{"lat", "lng"}`, every 5 seconds. Positions live only in Redis: a geo index for "nearest rider" and a last-seen time per rider. After 60 seconds of silence a rider is offline until the next ping. Test riders from `/api/eval/actors` start online near the requested point.
 
 Measured on one laptop, API and load generator together: about 1,900 pings per second. 100 riders send 20.
+
+## Dispatch
+
+When an order becomes READY the API adds a job to a Redis queue and answers. The worker then offers the order to the nearest online rider with a free slot within `DISPATCH_RADIUS_METERS` (default 5000).
+
+| Request | Meaning |
+|---|---|
+| `GET /api/riders/:id/offers` | Offers waiting for this rider |
+| `POST /api/riders/:id/offers/:offerId/accept` | Take the order. Works for 30 seconds, then 409 `OFFER_EXPIRED`. Safe to repeat |
+| `POST /api/riders/:id/offers/:offerId/reject` | Refuse it. The next rider is asked, and this one is not asked about this order for 60 seconds |
+
+- Accepting sets `rider_id`; the order stays READY until the rider reports PICKED_UP.
+- An offer reserves one of the rider's slots, so accepting in time always has room.
+- Riders asked least often about an order come first, then the nearest.
+- With no rider available the order stays READY and is retried every 2 seconds.
+- Postgres decides everything; the queue only wakes the worker. The same 2 second sweep repairs whatever a crash or a lost job left undone.
+
+`npm run simulate -- [url] [orders] [riders] [seconds]` plays a busy city through the public API and counts double assignments and riders over capacity. It needs `EVAL_HOOKS=true` and the server's `PAYMENT_WEBHOOK_SECRET`.

@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { Actor } from './auth.ts';
 import { pool, withTransaction } from './db.ts';
+import { requestDispatch } from './dispatch-queue.ts';
 import { AppError } from './errors.ts';
+import { releaseSlot, withdrawOffer } from './offers.ts';
 import { assertTransition, type Status } from './order-state.ts';
 import type { Location } from './schemas.ts';
 
@@ -77,7 +79,7 @@ export async function getOrder(id: string, actor: Actor) {
 }
 
 export async function changeStatus(id: string, to: Status, actor: Actor) {
-  return withTransaction(async (tx) => {
+  const changed = await withTransaction(async (tx) => {
     // FOR UPDATE locks this order: parallel changes queue up, and each sees the result of the one before.
     const { rows: [order] } = await tx.query<OrderRow>('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [id]);
     if (!order) throw new AppError(404, 'ORDER_NOT_FOUND', 'No order with this id');
@@ -95,6 +97,12 @@ export async function changeStatus(id: string, to: Status, actor: Actor) {
       [id, to, refund ? 'REFUND_DUE' : order.payment_status]);
     await tx.query('INSERT INTO order_events (order_id, from_status, to_status, actor_id) VALUES ($1, $2, $3, $4)',
       [id, order.status, to, actor.id]);
+    // Give the rider's slot back in the same transaction, so load always matches the orders.
+    if (to === 'CANCELLED') await withdrawOffer(tx, id);
+    if (to === 'DELIVERED') await releaseSlot(tx, order.rider_id!);
     return toJson(updated!);
   });
+  // After the commit, so the worker can see the new status. The rider is found in the background.
+  if (to === 'READY') await requestDispatch(id);
+  return changed;
 }

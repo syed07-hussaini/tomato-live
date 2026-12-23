@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import { signToken } from '../src/auth.ts';
 import { pool } from '../src/db.ts';
+import { acceptOffer, dispatchOrder } from '../src/offers.ts';
 import { STATUSES } from '../src/order-state.ts';
 import { startApp, type Person } from './helpers.ts';
 
@@ -18,8 +20,16 @@ const order = (extra = {}) => ({ restaurant_id: restaurant.id, items: [{ name: '
 const place = (body: object = order(), key: string = crypto.randomUUID(), who = customer) =>
   t.call('POST', '/api/orders', who, body, { 'idempotency-key': key });
 const move = (id: string, status: string, who: Person) => t.call('POST', `/api/orders/${id}/status`, who, { status });
-/** Shortcut: payments have their own tests, and riders are assigned by dispatch (M4). */
-const payAndAssign = (id: string) => pool.query(`UPDATE orders SET payment_status = 'PAID', rider_id = $2 WHERE id = $1`, [id, rider.id]);
+/** Shortcut: payments have their own tests. */
+const pay = (id: string) => pool.query(`UPDATE orders SET payment_status = 'PAID' WHERE id = $1`, [id]);
+/** Finds a rider through real dispatch, and has that rider accept. */
+async function assignRider(id: string): Promise<Person> {
+  await t.actors({ riders: 1 });
+  await dispatchOrder(id);
+  const { rows: [offer] } = await pool.query(`SELECT id, rider_id FROM offers WHERE order_id = $1 AND status = 'PENDING'`, [id]);
+  await acceptOffer(offer.rider_id, offer.id);
+  return { id: offer.rider_id, token: signToken(t.app, { id: offer.rider_id, role: 'rider' }) };
+}
 
 test('an order has id, status and an exact total', async () => {
   const items = [{ name: 'Idli', quantity: 3, price: 0.1 }, { name: 'Vada', price: 19.99 }];
@@ -70,9 +80,13 @@ test('the full journey works and is recorded', async () => {
   expect((await move(id, 'ACCEPTED', restaurant)).body.status).toBe('ACCEPTED');
   expect((await move(id, 'READY', restaurant)).body.status).toBe('READY');
   expect((await move(id, 'PICKED_UP', t.admin)).code).toBe('NO_RIDER');
-  await payAndAssign(id);
-  expect((await move(id, 'PICKED_UP', rider)).body.status).toBe('PICKED_UP');
-  expect((await move(id, 'DELIVERED', rider)).body.status).toBe('DELIVERED');
+  const assigned = await assignRider(id);
+  // Created after the assignment, so dispatch cannot have chosen this rider.
+  const { riders: [outsider] } = await t.actors({ riders: 1 });
+  expect((await move(id, 'PICKED_UP', outsider!)).status).toBe(403);
+  expect((await pool.query('SELECT rider_id FROM orders WHERE id = $1', [id])).rows[0].rider_id).toBe(assigned.id);
+  expect((await move(id, 'PICKED_UP', assigned)).body.status).toBe('PICKED_UP');
+  expect((await move(id, 'DELIVERED', assigned)).body.status).toBe('DELIVERED');
   const { rows } = await pool.query('SELECT to_status FROM order_events WHERE order_id = $1 ORDER BY id', [id]);
   expect(rows.map((r) => r.to_status)).toEqual(['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED']);
 });
@@ -84,8 +98,13 @@ test('all 36 status pairs: only the 7 legal ones succeed', async () => {
   for (const from of STATUSES) {
     for (const to of STATUSES) {
       const { body: { id } } = await place();
-      await payAndAssign(id);
-      await pool.query('UPDATE orders SET status = $2 WHERE id = $1', [id, from]);
+      await pay(id);
+      // Jump straight to a status, keeping the rider's load right: one order, one slot.
+      const { riders: [r] } = await t.actors({ riders: ['READY', 'PICKED_UP', 'DELIVERED'].includes(from) ? 1 : 0 });
+      await pool.query(`WITH slot AS (UPDATE riders SET load = $4 WHERE user_id = $3)
+        UPDATE orders SET status = $2, rider_id = $3 WHERE id = $1`, [id, from, r?.id ?? null, from === 'DELIVERED' ? 0 : 1]);
+      if (from === 'READY') await pool.query(`INSERT INTO offers (order_id, rider_id, status, expires_at, responded_at)
+        VALUES ($1, $2, 'ACCEPTED', now(), now())`, [id, r!.id]);
       const res = await move(id, to, t.admin);
       if (res.status === 200) worked.push(`${from}>${to}`);
       else expect(res.status).toBeOneOf([403, 409]);
@@ -96,7 +115,7 @@ test('all 36 status pairs: only the 7 legal ones succeed', async () => {
 
 test('each role can only make its own moves, on its own orders', async () => {
   const { body: { id } } = await place();
-  await payAndAssign(id);
+  await pay(id);
   expect((await move(id, 'ACCEPTED', customer)).status).toBe(403);
   expect((await move(id, 'ACCEPTED', rider)).status).toBe(403);
   expect((await move(id, 'ACCEPTED', otherRestaurant)).status).toBe(403);
@@ -110,7 +129,7 @@ test('each role can only make its own moves, on its own orders', async () => {
 test('accept and cancel at the same moment: exactly one wins', async () => {
   for (let i = 0; i < 15; i++) {
     const { body: { id } } = await place();
-    await payAndAssign(id);
+    await pay(id);
     const results = await Promise.all([
       move(id, 'ACCEPTED', restaurant), move(id, 'CANCELLED', customer), move(id, 'ACCEPTED', restaurant),
     ]);

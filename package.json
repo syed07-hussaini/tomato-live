@@ -13,7 +13,8 @@
     "migrate": "node --env-file-if-exists=.env src/migrate.ts",
     "pay": "node --env-file-if-exists=.env scripts/mock-payment.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "simulate": "node --env-file-if-exists=.env scripts/simulate.ts"
   },
   "dependencies": {
     "@fastify/jwt": "^10.2.10",

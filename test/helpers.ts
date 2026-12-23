@@ -2,6 +2,7 @@ import type { InjectOptions } from 'fastify';
 import { buildApp } from '../src/app.ts';
 import { signToken } from '../src/auth.ts';
 import { pool } from '../src/db.ts';
+import { closeQueue } from '../src/dispatch-queue.ts';
 import { migrate } from '../src/migrate.ts';
 import { redis } from '../src/redis.ts';
 
@@ -19,13 +20,24 @@ export async function startApp() {
     return { status: res.statusCode, body: res.json(), code: res.json().error?.code as string | undefined };
   };
 
-  const actors = async (counts: { riders?: number; restaurants?: number; customers?: number; rider_capacity?: number }) =>
+  const actors = async (counts: { riders?: number; restaurants?: number; customers?: number; rider_capacity?: number; near?: { lat: number; lng: number } }) =>
     (await call('POST', '/api/eval/actors', null, { near, ...counts })).body as
       { riders: (Person & { capacity: number })[]; restaurants: Person[]; customers: Person[] };
 
   const { rows } = await pool.query(`INSERT INTO users (role, name) VALUES ('admin', 'Test admin') RETURNING id`);
   const admin: Person = { id: rows[0].id, token: signToken(app, { id: rows[0].id, role: 'admin' }) };
 
-  const stop = async () => { await app.close(); await Promise.all([pool.end(), redis.quit()]); };
+  const stop = async () => { await app.close(); await closeQueue(); await Promise.all([pool.end(), redis.quit()]); };
   return { app, call, actors, admin, stop };
+}
+
+/** Riders whose load differs from what their offers and orders say. Must always be empty. */
+export async function wrongLoads() {
+  const { rows } = await pool.query(`
+    SELECT * FROM (
+      SELECT r.user_id, r.load, r.capacity,
+        (SELECT count(*) FROM offers f WHERE f.rider_id = r.user_id AND f.status = 'PENDING')::int
+        + (SELECT count(*) FROM orders o WHERE o.rider_id = r.user_id AND o.status IN ('READY', 'PICKED_UP'))::int AS real
+      FROM riders r) x WHERE load <> real OR real > capacity`);
+  return rows;
 }

@@ -1,0 +1,152 @@
+// Plays a busy city against a running API, through public endpoints only.
+// Usage: npm run simulate -- [api url] [orders] [riders] [seconds]
+// Some riders refuse, ignore the offer, answer too late, or answer twice.
+import { randomUUID } from 'node:crypto';
+import { sign } from '../src/webhook-signature.ts';
+
+const [url = 'http://localhost:4000', orderCount = '300', riderCount = '100', seconds = '120'] = process.argv.slice(2);
+const secret = process.env.PAYMENT_WEBHOOK_SECRET;
+if (!secret) throw new Error('Set PAYMENT_WEBHOOK_SECRET in .env');
+const GRACE_MS = 100_000; // after the last order is placed
+const near = { lat: 12.9716, lng: 77.5946 };
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const between = (a: number, b: number) => a + Math.random() * (b - a);
+
+type Person = { id: string; token: string };
+const latencies: number[] = [];
+const problems = new Map<string, number>();
+const note = (what: string) => problems.set(what, (problems.get(what) ?? 0) + 1);
+
+async function call(method: string, path: string, who?: Person, body?: unknown, headers: Record<string, string> = {}) {
+  const raw = body === undefined ? undefined : JSON.stringify(body);
+  const started = performance.now();
+  try {
+    const res = await fetch(url + path, {
+      method, body: raw,
+      headers: { ...(raw && { 'content-type': 'application/json' }), ...(who && { authorization: `Bearer ${who.token}` }), ...headers },
+    });
+    const json = await res.json() as any;
+    latencies.push(performance.now() - started);
+    if (res.status >= 500) note(`HTTP ${res.status}`);
+    return { status: res.status, body: json, code: json?.error?.code as string | undefined };
+  } catch {
+    note('connection failed');
+    return { status: 0, body: {} as any, code: 'NO_ANSWER' };
+  }
+}
+
+const made = await call('POST', '/api/eval/actors', undefined,
+  { riders: Number(riderCount), restaurants: 20, customers: 50, near, rider_capacity: 2 });
+if (made.status !== 200) throw new Error(`Could not create actors: ${made.status}`);
+const { riders, restaurants, customers } = made.body as { riders: (Person & { capacity: number })[]; restaurants: Person[]; customers: Person[] };
+
+const acceptedBy = new Map<string, Set<string>>(); // order -> every rider told "yes, it is yours"
+const readyAt = new Map<string, number>();
+const firstOffer = new Map<string, number>();
+const delivered = new Set<string>();
+const answers = { accepted: 0, refused: 0, ignored: 0, late: 0, twice: 0 };
+let lateAccepted = 0;
+let overCapacity = 0;
+let done = false;
+
+async function customer(i: number) {
+  await sleep((i / Number(orderCount)) * Number(seconds) * 1000);
+  const who = customers[i % customers.length]!;
+  const shop = restaurants[i % restaurants.length]!;
+  const order = await call('POST', '/api/orders', who, { restaurant_id: shop.id, items: [{ name: 'Biryani', price: 250 }] },
+    { 'idempotency-key': randomUUID() });
+  if (order.status !== 201) return note(`order not created: ${order.status} ${order.code}`);
+  const id = order.body.id as string;
+  const event = { id: `evt_${randomUUID()}`, type: 'payment.succeeded', data: { order_id: id, amount: order.body.total } };
+  const paid = await call('POST', '/api/payments/webhook', undefined, event, { 'x-signature': sign(secret!, Buffer.from(JSON.stringify(event))) });
+  if (paid.status !== 200) note(`payment refused: ${paid.status}`);
+  for (const status of ['ACCEPTED', 'READY']) {
+    if (status === 'READY') readyAt.set(id, performance.now());
+    const moved = await call('POST', `/api/orders/${id}/status`, shop, { status });
+    if (moved.status !== 200) note(`${status} refused: ${moved.status} ${moved.code}`);
+  }
+}
+
+async function rider(me: Person & { capacity: number }) {
+  const at = { lat: near.lat + between(-0.012, 0.012), lng: near.lng + between(-0.012, 0.012) };
+  const seen = new Set<string>();
+  let holding = 0; // lowered when delivery is SENT, so it never overstates what the server allowed
+  const answer = (offerId: string, what: string) => call('POST', `/api/riders/${me.id}/offers/${offerId}/${what}`, me);
+
+  async function handle(offer: { offer_id: string; order_id: string }) {
+    const mood = Math.random();
+    await sleep(between(200, 2000));
+    if (mood < 0.10) { answers.refused++; await answer(offer.offer_id, 'reject'); return; }
+    if (mood < 0.13) { answers.ignored++; return; }
+    if (mood < 0.16) {
+      answers.late++;
+      await sleep(31_000);
+      if ((await answer(offer.offer_id, 'accept')).status === 200) lateAccepted++;
+      return;
+    }
+    const twice = mood < 0.30;
+    if (twice) answers.twice++;
+    const replies = await Promise.all(Array.from({ length: twice ? 2 : 1 }, () => answer(offer.offer_id, 'accept')));
+    if (!replies.some((r) => r.status === 200)) return note(`accept refused: ${replies[0]!.status} ${replies[0]!.code}`);
+    answers.accepted++;
+    if (!acceptedBy.has(offer.order_id)) acceptedBy.set(offer.order_id, new Set());
+    acceptedBy.get(offer.order_id)!.add(me.id);
+    if (++holding > me.capacity) overCapacity++;
+    await sleep(between(3000, 8000));
+    const picked = await call('POST', `/api/orders/${offer.order_id}/status`, me, { status: 'PICKED_UP' });
+    if (picked.status !== 200) note(`PICKED_UP refused: ${picked.status} ${picked.code}`);
+    await sleep(between(10_000, 25_000));
+    holding--;
+    const dropped = await call('POST', `/api/orders/${offer.order_id}/status`, me, { status: 'DELIVERED' });
+    if (dropped.status === 200) delivered.add(offer.order_id); else note(`DELIVERED refused: ${dropped.status} ${dropped.code}`);
+  }
+
+  const pings = (async () => {
+    await sleep(between(0, 5000));
+    while (!done) {
+      at.lat += between(-0.0003, 0.0003); at.lng += between(-0.0003, 0.0003);
+      await call('POST', `/api/riders/${me.id}/location`, me, at);
+      await sleep(5000);
+    }
+  })();
+  const work: Promise<unknown>[] = [];
+  while (!done) {
+    const { body } = await call('GET', `/api/riders/${me.id}/offers`, me);
+    for (const offer of body.offers ?? []) {
+      if (seen.has(offer.offer_id)) continue;
+      seen.add(offer.offer_id);
+      if (!firstOffer.has(offer.order_id)) firstOffer.set(offer.order_id, performance.now());
+      work.push(handle(offer));
+    }
+    await sleep(between(800, 1200));
+  }
+  await Promise.all([pings, ...work]);
+}
+
+const started = performance.now();
+const everyone = riders.map(rider);
+const placing = Promise.all(Array.from({ length: Number(orderCount) }, (_, i) => customer(i)));
+const progress = setInterval(() => console.log(
+  `${Math.round((performance.now() - started) / 1000)} s: ready ${readyAt.size}, assigned ${acceptedBy.size}, delivered ${delivered.size}`), 20_000);
+await placing;
+const giveUp = performance.now() + GRACE_MS;
+while (delivered.size < readyAt.size && performance.now() < giveUp) await sleep(500);
+const took = (performance.now() - started) / 1000;
+done = true;
+clearInterval(progress);
+await Promise.all(everyone);
+
+const at = (values: number[], q: number) => Math.round(values.sort((a, b) => a - b)[Math.floor(values.length * q)] ?? NaN);
+const waits = [...firstOffer].flatMap(([id, t]) => (readyAt.has(id) ? [t - readyAt.get(id)!] : []));
+const doubles = [...acceptedBy.values()].filter((r) => r.size > 1).length;
+console.log(JSON.stringify({
+  orders_ready: readyAt.size, orders_assigned: acceptedBy.size, orders_delivered: delivered.size,
+  double_assignments: doubles, over_capacity: overCapacity, late_accepts_allowed: lateAccepted,
+  answers, seconds: Math.round(took),
+  ready_to_offer_seen_ms: { p50: at(waits, 0.5), p95: at(waits, 0.95), max: at(waits, 0.9999) },
+  requests: latencies.length, request_ms: { p50: at(latencies, 0.5), p99: at(latencies, 0.99) },
+  problems: Object.fromEntries(problems),
+}, null, 2));
+const ok = !doubles && !overCapacity && !lateAccepted && delivered.size === Number(orderCount);
+console.log(ok ? 'PASS' : 'FAIL');
+process.exit(ok ? 0 : 1);
