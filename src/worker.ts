@@ -1,13 +1,35 @@
 import { beat } from './health.ts';
 import { redis } from './redis.ts';
+import { sweepSilentRiders } from './rider-locations.ts';
 import { onShutdown } from './shutdown.ts';
 
-// The dispatch queue consumer is added here in M4. For now the worker only reports that it is alive.
+/** Repeats a job, never overlapping itself. One failure is logged and the next run still happens. */
+function every(ms: number, name: string, job: () => Promise<unknown>) {
+  let running = false;
+  return setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      await job();
+    } catch (err) {
+      console.error(`${name} failed:`, err);
+    } finally {
+      running = false;
+    }
+  }, ms);
+}
+
 await beat();
-const timer = setInterval(() => beat().catch((err) => console.error('Heartbeat failed:', err.message)), 10_000);
+const timers = [
+  every(10_000, 'Heartbeat', beat),
+  every(5_000, 'Offline sweep', async () => {
+    const silent = await sweepSilentRiders();
+    if (silent.length) console.log(`${silent.length} rider(s) went offline`);
+  }),
+];
 console.log('Worker started');
 
 onShutdown(async () => {
-  clearInterval(timer);
+  timers.forEach(clearInterval);
   await redis.quit();
 });

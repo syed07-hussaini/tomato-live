@@ -4,7 +4,7 @@ Order dispatch and live tracking backend: Node + TypeScript, Fastify, Postgres, 
 
 Live: https://tomato-live-production-b4499c05.up.railway.app ([docs](https://tomato-live-production-b4499c05.up.railway.app/docs), [health](https://tomato-live-production-b4499c05.up.railway.app/health))
 
-Status: login, roles, orders, idempotency and payments work. Locations, dispatch, tracking and AI support are not built yet.
+Status: login, roles, orders, idempotency, payments and rider locations work. Dispatch, tracking and AI support are not built yet.
 
 ## Run it locally
 
@@ -28,11 +28,12 @@ One Docker image runs as two processes.
 | File | Job |
 |---|---|
 | `src/api.ts` | Starts the HTTP API; applies database migrations first |
-| `src/worker.ts` | Background process; dispatch will run here |
+| `src/worker.ts` | Background process: marks silent riders offline; dispatch will run here |
 | `src/app.ts` | Routes, validation, error format, OpenAPI docs |
 | `src/auth.ts` | Password hashing, tokens, `requireRole` |
 | `src/order-state.ts` | The table of legal status moves |
 | `src/orders.ts` | Create, read and move orders |
+| `src/rider-locations.ts` | Rider positions in Redis: save, nearest, offline sweep |
 | `src/webhook-signature.ts` | Signs and verifies payment messages |
 | `src/payments.ts` | Applies a verified payment once |
 | `src/routes/` | HTTP routes and their schemas |
@@ -58,3 +59,9 @@ Known limit: there is no menu, so item prices come from the client. A real shop 
 Payment does not accept the order by itself: it allows the restaurant to accept it. Paying a cancelled order marks it `REFUND_DUE`; actually sending refunds is out of scope.
 
 To play the provider locally: `npm run pay -- <order id> <amount>`.
+
+## Rider locations
+
+`POST /api/riders/:id/location` with `{"lat", "lng"}`, every 5 seconds. Positions live only in Redis: a geo index for "nearest rider" and a last-seen time per rider. After 60 seconds of silence a rider is offline until the next ping. Test riders from `/api/eval/actors` start online near the requested point.
+
+Measured on one laptop, API and load generator together: about 1,900 pings per second. 100 riders send 20.

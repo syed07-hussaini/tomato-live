@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
-export const location = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) });
+// Redis geo indexes stop at about 85 degrees of latitude, far beyond any city.
+export const location = z.object({ lat: z.number().min(-85).max(85), lng: z.number().min(-180).max(180) });
 export type Location = z.infer<typeof location>;
 
 /** Short trimmed text. Postgres cannot store the null character, so it is refused here. */

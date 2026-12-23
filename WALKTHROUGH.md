@@ -53,3 +53,17 @@
 **Why `timingSafeEqual` and not `===`?** `===` stops at the first wrong character, so response time hints at how much was right.
 
 **The customer cancels just as the payment lands?** The row lock puts them in order. Either way the result is a cancelled order marked REFUND_DUE. The test runs this race 15 times.
+
+## M3: rider locations
+
+**Why Redis and not Postgres?** Pings are frequent and only the latest one matters. Redis overwrites one small entry in memory. Postgres would write every ping to disk and leave an old row version to clean up each time.
+
+**How do location writes scale?** A ping is one Redis round trip and never touches Postgres; the signed token already proves who the rider is. 10,000 riders would be 2,000 pings per second, about what one laptop process handled. Beyond that: run more API copies (they share nothing but Redis), then split the keys by city.
+
+**How does "nearest rider" work?** Redis GEO turns latitude and longitude into one number where nearby places usually have nearby numbers, and keeps riders sorted by it. A search reads only the area around the restaurant, not every rider.
+
+**How does a rider go offline?** We store the time of the last ping. Every search ignores riders silent for 60 seconds, so the answer is right at once. The worker also removes them every 5 seconds, to keep the index small.
+
+**A ping arrives exactly while the worker is removing that rider?** The removal is a Lua script, which Redis runs as one step. The ping is handled fully before it (rider stays) or fully after it (rider comes back online).
+
+**What if Redis loses its data?** Riders look offline for at most 5 seconds, until their next ping. Orders and payments are in Postgres and are not affected.
