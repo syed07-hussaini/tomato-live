@@ -1,0 +1,33 @@
+{
+  "name": "tomato-live",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Order dispatch and live tracking backend",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "api": "node --env-file-if-exists=.env src/api.ts",
+    "worker": "node --env-file-if-exists=.env src/worker.ts",
+    "migrate": "node --env-file-if-exists=.env src/migrate.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fastify/swagger": "^9.10.0",
+    "@fastify/swagger-ui": "^6.1.5",
+    "bullmq": "^6.9.0",
+    "fastify": "^5.12.10",
+    "fastify-type-provider-zod": "^7.0.0",
+    "ioredis": "^6.2.0",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
