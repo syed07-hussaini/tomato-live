@@ -37,9 +37,10 @@ export async function startApp(gemini: Gemini | null = null) {
 export async function wrongLoads() {
   const { rows } = await pool.query(`
     SELECT * FROM (
-      SELECT r.user_id, r.load, r.capacity,
-        (SELECT count(*) FROM offers f WHERE f.rider_id = r.user_id AND f.status = 'PENDING')::int
-        + (SELECT count(*) FROM orders o WHERE o.rider_id = r.user_id AND o.status IN ('READY', 'PICKED_UP'))::int AS real
-      FROM riders r) x WHERE load <> real OR real > capacity`);
+      SELECT r.user_id, r.load, r.capacity, (coalesce(f.n, 0) + coalesce(o.n, 0))::int AS real
+        FROM riders r
+        LEFT JOIN (SELECT rider_id, count(*) AS n FROM offers WHERE status = 'PENDING' GROUP BY rider_id) f ON f.rider_id = r.user_id
+        LEFT JOIN (SELECT rider_id, count(*) AS n FROM orders WHERE status IN ('READY', 'PICKED_UP') GROUP BY rider_id) o ON o.rider_id = r.user_id
+    ) x WHERE load <> real OR real > capacity`);
   return rows;
 }

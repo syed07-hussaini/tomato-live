@@ -35,6 +35,7 @@ One Docker image runs as two processes.
 | `src/order-state.ts` | The table of legal status moves |
 | `src/orders.ts` | Create, read and move orders |
 | `src/offers.ts` | Dispatch rules: offer, accept, reject, expire, and each rider's load |
+| `src/batches.ts` | Two orders for one rider on one route: which fit, and making, taking and closing a batch |
 | `src/dispatch-queue.ts` | Queue, worker and recovery sweep around those rules |
 | `src/rider-locations.ts` | Rider positions in Redis: save and announce, nearest, offline sweep |
 | `src/tracking.ts` | Follows orders for everyone connected to this process |
@@ -93,6 +94,24 @@ When an order becomes READY the API adds a job to a Redis queue and answers. The
 
 `npm run simulate -- [url] [orders] [riders] [seconds]` plays a busy city through the public API, with every customer following their order live. It counts double assignments, riders over capacity and tracking mistakes. It needs `EVAL_HOOKS=true` and the server's `PAYMENT_WEBHOOK_SECRET`.
 
+## Batching
+
+When two orders fit on one route, one rider gets an offer for both. Each is still a normal offer with its own slot, so the dispatch endpoints above work unchanged and answer one order at a time.
+
+| Request | Meaning |
+|---|---|
+| `GET /api/riders/:id/batches` | Batches with an offer waiting for this rider, orders listed in delivery order |
+| `POST /api/riders/:id/batches/:batchId/accept` | Take every order of the batch, or none (409 `BATCH_NOT_AVAILABLE`). Safe to repeat |
+
+- **Pair:** both orders wait for a rider. **Join:** the rider has accepted the first order and not collected it, and carries nothing else.
+- The orders fit if the shared trip is not longer than two separate trips and no customer waits more than `BATCH_MAX_DELAY_MINUTES` (3) longer than alone.
+- **The nearest rider still comes first.** With `BATCH_MAX_EXTRA_PICKUP_SECONDS=0` a batch only ever goes to the rider normal dispatch would ask first.
+- If the rider collects the first order before answering, the second offer is closed and that order is dispatched normally.
+- `BATCHING=false` on the worker stops new batches. Existing ones finish normally.
+- Known limit: with 3 minutes, two different restaurants never fit, because the extra counter and the first handover already take 4. The limits are our assumptions; see `.env.example`.
+
+`BATCHES=true npm run simulate` plays a city where orders often fit together.
+
 ## Live tracking
 
 `GET /api/orders/:id/track` is a Server-Sent Events stream for the order's customer, restaurant, rider, or an admin. Send the token in the `Authorization` header.
@@ -116,7 +135,7 @@ Every event's `data` is the full current state:
 - A `: keep-alive` comment comes every 15 seconds. The host ends any request after 15 minutes, so clients must reconnect.
 - One user can hold 50 streams per API process.
 
-**ETA** = straight-line distance x 1.3 at 20 km/h. Before pickup it covers rider to restaurant, 2 minutes at the counter, and restaurant to customer. Known limits: 1.3 and 20 km/h are assumptions, there is no traffic data, and a second order on the same trip is not counted.
+**ETA** = straight-line distance x 1.3 at 20 km/h. Before pickup it covers rider to restaurant, 2 minutes at the counter, and restaurant to customer. Known limits: 1.3 and 20 km/h are assumptions, there is no traffic data, and only orders in the same [batch](#batching) count each other's stops.
 
 Browsers' `EventSource` cannot send an `Authorization` header. Use `fetch` and read the stream, as `scripts/track.ts` does. Tokens in the URL are not supported because URLs end up in logs.
 

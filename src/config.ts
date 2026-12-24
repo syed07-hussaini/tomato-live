@@ -28,6 +28,11 @@ const schema = z.object({
   DELAY_PICKUP_MINUTES: minutes(10),
   DELAY_ROAD_MINUTES: minutes(10),
   DELAY_TOTAL_MINUTES: minutes(45),
+  // Two orders on one route. Off = no new batches; existing ones finish normally. The limits are our assumptions.
+  BATCHING: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
+  BATCH_MAX_EXTRA_PICKUP_SECONDS: z.coerce.number().min(0).max(600).default(0),
+  BATCH_MAX_DELAY_MINUTES: z.coerce.number().positive().max(60).default(3),
+  BATCH_MAX_RESTAURANT_METERS: z.coerce.number().min(0).max(5000).default(500),
   // Rate limits: how many at once, and how many come back per minute. Our assumptions as well.
   RATE_GENERAL_BURST: burst(300),
   RATE_GENERAL_PER_MINUTE: rate(600),

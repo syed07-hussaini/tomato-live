@@ -1,5 +1,6 @@
 import { Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
+import { closeLeftBehind, leftBehind, offerBatch } from './batches.ts';
 import { config } from './config.ts';
 import { dispatchOrder, expireOffer, OFFER_SECONDS, overdueOffers, waitingOrders } from './offers.ts';
 import { redis } from './redis.ts';
@@ -27,11 +28,14 @@ export async function requestDispatch(orderId: string) {
 }
 
 async function dispatch(orderId: string) {
-  const result = await dispatchOrder(orderId);
+  const batch = await offerBatch(orderId); // null almost always: then the normal search runs
+  const result = batch ?? await dispatchOrder(orderId);
   if (typeof result === 'string') return result;
-  // 50 ms late on purpose: a job that ran early would find the offer still open and do nothing.
-  await queue.add('expire', { offerId: result.offerId }, { delay: OFFER_SECONDS * 1000 + 50 });
-  return 'OFFERED';
+  for (const offerId of 'offerIds' in result ? result.offerIds : [result.offerId]) {
+    // 50 ms late on purpose: a job that ran early would find the offer still open and do nothing.
+    await queue.add('expire', { offerId }, { delay: OFFER_SECONDS * 1000 + 50 });
+  }
+  return batch ? 'BATCHED' : 'OFFERED';
 }
 
 export async function handleJob(data: Job) {
@@ -46,6 +50,7 @@ export async function handleJob(data: Job) {
  */
 export async function recover() {
   await eachOf(await overdueOffers(), expireOffer);
+  await eachOf(await leftBehind(), closeLeftBehind);
   await eachOf(await waitingOrders(), dispatch);
 }
 

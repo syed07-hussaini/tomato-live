@@ -4,10 +4,11 @@ import { config } from './config.ts';
 import { pool, withTransaction } from './db.ts';
 import { AppError } from './errors.ts';
 import { nearestRiders } from './rider-locations.ts';
+import type { Location } from './schemas.ts';
 
 // LOCK ORDER, everywhere: order -> its offer -> at most ONE rider.
 // The rider is always last, so whoever holds a rider never waits for anything else. That makes a
-// circle of waiting (a deadlock) impossible.
+// circle of waiting (a deadlock) impossible. Two orders of a batch are waited for only in id order.
 //
 // clock_timestamp() is the real current time. now() is when the transaction STARTED, so a request
 // that waited for a lock could use it to slip past a deadline.
@@ -19,7 +20,7 @@ type OfferStatus = 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'EXPIRED' | 'CANCELLED'
 
 class RiderFull extends Error {}
 
-const lockOrder = async (tx: PoolClient, orderId: string) =>
+export const lockOrder = async (tx: PoolClient, orderId: string) =>
   (await tx.query<{ status: string; rider_id: string | null }>(
     'SELECT status, rider_id FROM orders WHERE id = $1 FOR UPDATE', [orderId])).rows[0];
 
@@ -38,9 +39,22 @@ export async function dispatchOrder(orderId: string): Promise<{ offerId: string;
   if (!order) return 'NOT_WAITING';
 
   // A first look without locks. offerTo() checks everything that matters again under lock.
-  const nearby = await nearestRiders(order, config.DISPATCH_RADIUS_METERS);
-  const { rows: candidates } = await pool.query<{ rider_id: string }>(
-    `SELECT r.user_id AS rider_id
+  const candidates = await candidatesFor(orderId, order);
+  for (const { rider_id: riderId } of candidates) {
+    const result = await offerTo(orderId, riderId);
+    if (result === 'NOT_WAITING') return result;
+    if (result !== 'UNAVAILABLE') return { offerId: result.offerId, riderId };
+  }
+  return 'NO_RIDER';
+}
+
+export type Candidate = { rider_id: string; asked: number; load: number; capacity: number; meters: number };
+
+/** Online riders in range with a free slot, in the order they should be asked. */
+export async function candidatesFor(orderId: string, restaurant: Location): Promise<Candidate[]> {
+  const nearby = await nearestRiders(restaurant, config.DISPATCH_RADIUS_METERS);
+  const { rows } = await pool.query<Omit<Candidate, 'meters'> & { position: number }>(
+    `SELECT r.user_id AS rider_id, r.load, r.capacity, count(past.id)::int AS asked, near.position::int AS position
        FROM unnest($1::uuid[]) WITH ORDINALITY AS near(id, position)
        JOIN riders r ON r.user_id = near.id
        LEFT JOIN offers past ON past.rider_id = r.user_id AND past.order_id = $2
@@ -48,13 +62,7 @@ export async function dispatchOrder(orderId: string): Promise<{ offerId: string;
       GROUP BY r.user_id, near.position
       ORDER BY count(past.id), near.position -- asked least often for this order, then nearest
     `, [nearby.map((r) => r.riderId), orderId]);
-
-  for (const { rider_id: riderId } of candidates) {
-    const result = await offerTo(orderId, riderId);
-    if (result === 'NOT_WAITING') return result;
-    if (result !== 'UNAVAILABLE') return { offerId: result.offerId, riderId };
-  }
-  return 'NO_RIDER';
+  return rows.map(({ position, ...r }) => ({ ...r, meters: nearby[position - 1]!.meters }));
 }
 
 /**
@@ -88,23 +96,34 @@ async function offerTo(orderId: string, riderId: string): Promise<{ offerId: str
   }
 }
 
-/** Locks the order, then the offer, and hands both to fn. */
-async function withLockedOffer<T>(
+type LockedOffer = { order_id: string; rider_id: string; status: OfferStatus; in_time: boolean; partner_id: string | null; partner_left: boolean };
+
+/**
+ * Locks the order, then the offer, and hands both to fn. With `andPartner` the other order of a batch is locked too,
+ * always in id order, so that nobody can hold the two the other way round.
+ */
+export async function withLockedOffer<T>(
   offerId: string,
-  fn: (tx: PoolClient, offer: { order_id: string; rider_id: string; status: OfferStatus; in_time: boolean }) => Promise<T>,
+  fn: (tx: PoolClient, offer: LockedOffer) => Promise<T>,
   riderId?: string,
+  andPartner = false,
 ): Promise<T> {
-  // An offer never changes its order or rider, so this can be read before locking.
-  const { rows: [found] } = await pool.query<{ order_id: string; rider_id: string }>(
-    'SELECT order_id, rider_id FROM offers WHERE id = $1', [offerId]);
+  // An offer never changes its order or rider, and an open one never its batch, so this can be read before locking.
+  const { rows: [found] } = await pool.query<{ order_id: string; rider_id: string; partner_id: string | null }>(
+    `SELECT f.order_id, f.rider_id, p.order_id AS partner_id
+       FROM offers f LEFT JOIN offers p ON p.batch_id = f.batch_id AND p.id <> f.id WHERE f.id = $1`, [offerId]);
   if (!found || (riderId && found.rider_id !== riderId)) {
     throw new AppError(404, 'OFFER_NOT_FOUND', 'This rider has no such offer');
   }
   return withTransaction(async (tx) => {
-    await lockOrder(tx, found.order_id);
+    const ids = andPartner && found.partner_id ? [found.order_id, found.partner_id].sort() : [found.order_id];
+    const orders = new Map<string, Awaited<ReturnType<typeof lockOrder>>>();
+    for (const id of ids) orders.set(id, await lockOrder(tx, id));
+    const partner = found.partner_id ? orders.get(found.partner_id) : undefined;
+    const partnerLeft = partner?.rider_id === found.rider_id && (partner.status === 'PICKED_UP' || partner.status === 'DELIVERED');
     const { rows: [offer] } = await tx.query<{ status: OfferStatus; in_time: boolean }>(
       'SELECT status, expires_at > clock_timestamp() AS in_time FROM offers WHERE id = $1 FOR UPDATE', [offerId]);
-    return fn(tx, { ...found, ...offer! });
+    return fn(tx, { ...found, ...offer!, partner_left: partnerLeft });
   });
 }
 
@@ -112,11 +131,14 @@ const closed = (status: OfferStatus) => new AppError(409, `OFFER_${status}`, `Th
 
 /** Assigns the order to the rider. Repeating a successful accept returns the same result. */
 export async function acceptOffer(riderId: string, offerId: string) {
+  let partnerId: string | null = null;
   const result = await withLockedOffer(offerId, async (tx, offer) => {
     const accepted = { offer_id: offerId, order_id: offer.order_id, status: 'ACCEPTED' as const };
+    partnerId = offer.partner_id;
     if (offer.status === 'ACCEPTED') return accepted;
     if (offer.status !== 'PENDING') throw closed(offer.status);
     if (!offer.in_time) throw closed('EXPIRED');
+    if (offer.partner_left) throw closed('CANCELLED'); // the rider is on the way with the other order: no turning back
 
     // The slot was reserved when the offer was made, so load does not change here.
     await tx.query(`UPDATE offers SET status = 'ACCEPTED', responded_at = clock_timestamp() WHERE id = $1`, [offerId]);
@@ -126,8 +148,9 @@ export async function acceptOffer(riderId: string, offerId: string) {
       [offer.order_id, riderId]);
     if (!assigned.rowCount) throw new AppError(409, 'ORDER_NOT_AVAILABLE', 'The order can no longer be assigned');
     return accepted;
-  }, riderId);
+  }, riderId, true);
   await announceOrder(result.order_id); // the customer now has a rider to follow
+  if (partnerId) await announceOrder(partnerId); // and the other customer of a batch gets a new ETA
   return result;
 }
 

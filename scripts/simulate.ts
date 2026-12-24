@@ -2,6 +2,8 @@
 // Usage: npm run simulate -- [api url] [orders] [riders] [seconds]
 // Some riders refuse, ignore the offer, answer too late, or answer twice. Every customer follows their order live.
 // TRACK_URL sends the live streams to a second API process.
+// BATCHES=true builds a city where orders often fit together: few restaurants, customers of one restaurant living in the
+// same direction, riders who go to the restaurant, wait there, and take two orders at once when they are offered.
 import { randomUUID } from 'node:crypto';
 import { sign } from '../src/webhook-signature.ts';
 import { trackOrder } from './track.ts';
@@ -11,6 +13,7 @@ const secret = process.env.PAYMENT_WEBHOOK_SECRET;
 if (!secret) throw new Error('Set PAYMENT_WEBHOOK_SECRET in .env');
 const GRACE_MS = 100_000; // after the last order is placed
 const near = { lat: 12.9716, lng: 77.5946 };
+const batches = process.env.BATCHES === 'true';
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const between = (a: number, b: number) => a + Math.random() * (b - a);
 
@@ -42,6 +45,26 @@ const made = await call('POST', '/api/eval/actors', undefined,
 if (made.status !== 200) throw new Error(`Could not create actors: ${made.status}`);
 const { riders, restaurants, customers } = made.body as { riders: (Person & { capacity: number })[]; restaurants: Person[]; customers: Person[] };
 
+type Place = { lat: number; lng: number };
+const shift = (from: Place, meters: number, angle: number): Place => ({
+  lat: from.lat + (meters * Math.cos(angle)) / 111_195,
+  lng: from.lng + (meters * Math.sin(angle)) / 111_195 / Math.cos((from.lat * Math.PI) / 180),
+});
+/** Restaurants whose place we know, each with the direction its customers live in. */
+const shops = new Map<string, { at: Place; angle: number }>();
+if (batches) {
+  restaurants.length = 0;
+  for (let i = 0; i < 6; i++) {
+    const location = shift(near, 900, (i / 6) * 2 * Math.PI);
+    const { body } = await call('POST', '/api/auth/register', undefined,
+      { email: `sim-${randomUUID()}@example.com`, password: randomUUID(), name: 'Sim restaurant', role: 'restaurant', location });
+    restaurants.push(body);
+    shops.set(body.id, { at: location, angle: Math.random() * 2 * Math.PI });
+  }
+}
+const trips = new Map<string, { from: Place; to: Place }>(); // order -> its way, when known
+const batch = { pairs_taken: 0, joins_taken: 0, not_available: 0, left_behind: 0 };
+
 const acceptedBy = new Map<string, Set<string>>(); // order -> every rider told "yes, it is yours"
 const readyAt = new Map<string, number>();
 const firstOffer = new Map<string, number>();
@@ -61,11 +84,15 @@ async function customer(i: number) {
   await sleep((i / Number(orderCount)) * Number(seconds) * 1000);
   const who = customers[i % customers.length]!;
   const shop = restaurants[i % restaurants.length]!;
-  const order = await call('POST', '/api/orders', who, { restaurant_id: shop.id, items: [{ name: 'Biryani', price: 250 }] },
+  const known = shops.get(shop.id);
+  const drop = known && shift(known.at, between(600, 1200), known.angle + between(-0.1, 0.1));
+  const order = await call('POST', '/api/orders', who, { restaurant_id: shop.id, items: [{ name: 'Biryani', price: 250 }], ...(drop && { drop }) },
     { 'idempotency-key': randomUUID() });
   if (order.status !== 201) return note(`order not created: ${order.status} ${order.code}`);
   const id = order.body.id as string;
+  if (known && drop) trips.set(id, { from: known.at, to: drop });
   const seen: string[] = [];
+  let lastPing: number | undefined;
   streams.push(trackOrder(process.env.TRACK_URL ?? url, id, who.token, {
     signal: stopStreams.signal,
     onWait: () => { reconnects++; },
@@ -74,8 +101,10 @@ async function customer(i: number) {
       if (m.rider_id && acceptedBy.has(id) && !acceptedBy.get(id)!.has(m.rider_id)) note('stream names the wrong rider');
       if (m.rider_location && !m.rider_id) note('location without a rider');
       if (seen.at(-1) !== m.status) seen.push(m.status);
-      const sent = m.type === 'location' && pingSent.get(m.rider_location?.lat);
-      if (sent) pingDelays.push(performance.now() - sent);
+      const sent = m.rider_location && pingSent.get(m.rider_location.lat);
+      // Only the first time: a new ETA because of the other order in a batch repeats the last known position.
+      if (m.type === 'location' && sent && sent !== lastPing) pingDelays.push(performance.now() - sent);
+      if (sent) lastPing = sent;
     },
   }).then((end) => {
     const order = ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED'];
@@ -113,14 +142,34 @@ async function rider(me: Person & { capacity: number }) {
     const twice = mood < 0.30;
     if (twice) answers.twice++;
     const replies = await Promise.all(Array.from({ length: twice ? 2 : 1 }, () => answer(offer.offer_id, 'accept')));
-    if (!replies.some((r) => r.status === 200)) return note(`accept refused: ${replies[0]!.status} ${replies[0]!.code}`);
+    if (!replies.some((r) => r.status === 200)) {
+      // Correct when this rider has collected the other order of the batch meanwhile.
+      if (batches && replies[0]!.code === 'OFFER_CANCELLED') { batch.left_behind++; return; }
+      return note(`accept refused: ${replies[0]!.status} ${replies[0]!.code}`);
+    }
+    if (joins.has(offer.offer_id)) batch.joins_taken++;
+    await deliver(offer);
+  }
+
+  async function handleBatch(b: { batch_id: string; orders: { offer_id: string; order_id: string }[] }) {
+    await sleep(between(200, 2000));
+    const taken = await call('POST', `/api/riders/${me.id}/batches/${b.batch_id}/accept`, me);
+    if (taken.status !== 200) { if (taken.status === 409) batch.not_available++; else note(`batch refused: ${taken.status} ${taken.code}`); return; }
+    batch.pairs_taken++;
+    await Promise.all(b.orders.map(deliver));
+  }
+
+  async function deliver(offer: { order_id: string }) {
     answers.accepted++;
     if (!acceptedBy.has(offer.order_id)) acceptedBy.set(offer.order_id, new Set());
     acceptedBy.get(offer.order_id)!.add(me.id);
     if (++holding > me.capacity) overCapacity++;
-    await sleep(between(3000, 8000));
+    const trip = trips.get(offer.order_id);
+    if (trip) Object.assign(at, shift(trip.from, between(0, 20), between(0, 6)));
+    await sleep(trip ? between(5000, 14_000) : between(3000, 8000));
     const picked = await call('POST', `/api/orders/${offer.order_id}/status`, me, { status: 'PICKED_UP' });
     if (picked.status !== 200) note(`PICKED_UP refused: ${picked.status} ${picked.code}`);
+    if (trip) Object.assign(at, trip.to);
     await sleep(between(10_000, 25_000));
     holding--;
     const dropped = await call('POST', `/api/orders/${offer.order_id}/status`, me, { status: 'DELIVERED' });
@@ -137,7 +186,17 @@ async function rider(me: Person & { capacity: number }) {
     }
   })();
   const work: Promise<unknown>[] = [];
+  const joins = new Set<string>();
   while (!done) {
+    if (batches) {
+      for (const b of (await call('GET', `/api/riders/${me.id}/batches`, me)).body.batches ?? []) {
+        const open = b.orders.filter((o: { status: string }) => o.status === 'PENDING');
+        if (open.length === 1) joins.add(open[0].offer_id);
+        if (open.length < 2 || open.some((o: { offer_id: string }) => seen.has(o.offer_id)) || Math.random() < 0.3) continue; // some answer one by one
+        for (const o of open) { seen.add(o.offer_id); if (!firstOffer.has(o.order_id)) firstOffer.set(o.order_id, performance.now()); }
+        work.push(handleBatch(b));
+      }
+    }
     const { body } = await call('GET', `/api/riders/${me.id}/offers`, me);
     for (const offer of body.offers ?? []) {
       if (seen.has(offer.offer_id)) continue;
@@ -170,7 +229,7 @@ const doubles = [...acceptedBy.values()].filter((r) => r.size > 1).length;
 console.log(JSON.stringify({
   orders_ready: readyAt.size, orders_assigned: acceptedBy.size, orders_delivered: delivered.size,
   double_assignments: doubles, over_capacity: overCapacity, late_accepts_allowed: lateAccepted,
-  answers, seconds: Math.round(took),
+  answers, ...(batches && { batch }), seconds: Math.round(took),
   ready_to_offer_seen_ms: { p50: at(waits, 0.5), p95: at(waits, 0.95), max: at(waits, 0.9999) },
   requests: latencies.length, request_ms: { p50: at(latencies, 0.5), p99: at(latencies, 0.99) },
   live_streams: { finished: streamsFinished, reconnects, pings_seen: pingDelays.length,

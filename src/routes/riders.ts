@@ -1,6 +1,7 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { requireRole, type Actor } from '../auth.ts';
+import { acceptBatch, openBatches } from '../batches.ts';
 import { requestDispatch } from '../dispatch-queue.ts';
 import { AppError } from '../errors.ts';
 import { acceptOffer, openOffers, rejectOffer } from '../offers.ts';
@@ -57,6 +58,38 @@ export const riderRoutes: FastifyPluginAsyncZod = async (app) => {
   }, async (req) => {
     assertSelf(req.params.id, req.user);
     return { offers: await openOffers(req.params.id) };
+  });
+
+  app.get('/api/riders/:id/batches', {
+    onRequest: requireRole('rider', 'admin'),
+    schema: {
+      tags: ['riders'], summary: 'Two orders on one route, waiting for this rider\'s answer', security: bearer, params,
+      description: 'The same offers are also in /offers and can be answered one by one. Orders are listed in delivery order. '
+        + 'An order that is already ACCEPTED is one the rider has, and the PENDING one would travel with it.',
+      response: {
+        200: z.object({ batches: z.array(z.object({
+          batch_id: z.uuid(), expires_at: z.string(),
+          orders: z.array(z.object({ offer_id: z.uuid(), order_id: z.uuid(), status: z.enum(['PENDING', 'ACCEPTED']) })),
+        })) }), ...errors(400, 401, 403, 429),
+      },
+    },
+  }, async (req) => {
+    assertSelf(req.params.id, req.user);
+    return { batches: await openBatches(req.params.id) };
+  });
+
+  app.post('/api/riders/:id/batches/:batchId/accept', {
+    onRequest: requireRole('rider'),
+    schema: {
+      tags: ['riders'], summary: 'Take both orders, or neither', security: bearer, params: z.object({ id: z.uuid(), batchId: z.uuid() }),
+      response: {
+        200: z.object({ batch_id: z.uuid(), status: z.literal('ACCEPTED'), orders: z.array(z.object({ offer_id: z.uuid(), order_id: z.uuid() })) }),
+        ...errors(400, 401, 403, 404, 409, 429),
+      },
+    },
+  }, async (req) => {
+    assertSelf(req.params.id, req.user);
+    return acceptBatch(req.params.id, req.params.batchId);
   });
 
   app.post('/api/riders/:id/offers/:offerId/accept', {

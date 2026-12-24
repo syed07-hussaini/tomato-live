@@ -297,6 +297,57 @@ The code is `src/offers.ts` (the rules) and `src/dispatch-queue.ts` (what trigge
 - What does one check cost? (One trip to Redis per request.)
 - What did this break while building it? (A support test asked 24 questions in a row and hit the limit of 20. It stopped halfway and left a rider with a wrong load, which made the dispatch tests fail. The limiter was right; the test was not safe to interrupt.)
 
+## Bonus: batching two orders
+
+| File | What to look at |
+|---|---|
+| `src/batches.ts` | `allowedRiders` (nearest rule), `planRoute` (do they fit), `save` (all or nothing), `closeLeftBehind` |
+| `src/eta.ts` | `sharedEtaSeconds`: every stop that is still ahead |
+| `migrations/006_batches.sql` | Only additions, and the rules the database enforces itself |
+| `test/batches.test.ts` | Pairs, joins, races, switching off |
+
+### The path of one batch
+
+1. An order becomes READY. Before the normal search, the worker looks for another READY order nearby.
+2. It keeps only the rider that normal dispatch would ask first, and checks whether both trips fit on one route.
+3. One transaction creates the batch, the offers and the reserved slots. If anything changed meanwhile, all of it is undone.
+4. No batch possible? Normal dispatch runs, exactly as before.
+5. The rider takes both with one request, or answers each offer by itself.
+
+**Line for your walkthrough:** "A batch is two ordinary offers that know about each other. Every offer still owns one slot, so all the safety rules of dispatch keep working without a second set of rules."
+
+### Questions
+
+**What is the difference between a pair and a join?** Pair: neither order has a rider, so both are offered together. Join: the rider already accepted order A and is still on the way to the restaurant, and B is offered as an extra. Whatever happens to B, A's order row is never touched.
+
+**Does batching break "nearest rider first"?** No. The limit for a longer way to the restaurant is 0 seconds, so a batch only goes to the rider dispatch would have asked anyway. The cost is that fewer orders are batched.
+
+**How do you decide that two orders fit?** Two checks: the shared trip must not be longer than two separate trips, which rules out opposite directions, and nobody may wait more than 3 minutes longer than alone. We try both delivery orders and keep the better one.
+
+**Why are two different restaurants never batched?** The second customer waits for an extra counter (2 minutes) and the first handover (2 minutes). That is 4, and our limit is 3. The code supports it with a higher limit. We chose the customer's time over more batches.
+
+**What if the rider collects A while B's offer is still open?** B's offer is closed, its slot is freed and B is dispatched normally. The rider never turns back. If the API dies right after the pickup, the accept is refused anyway, because it locks A and sees it is gone, and the 2 second sweep closes the offer.
+
+**How do you avoid deadlocks with two orders?** The worker waits only for its own order. The second one it just tries with `SKIP LOCKED`: if someone else holds it, no batch. Accepting needs both, so it locks them in id order. Nobody can hold them the other way round.
+
+**Why must the load match exactly?** `WHERE load = 1` for a join proves that the rider carries only order A. With `load < capacity`, an order accepted a moment earlier could make it an unplanned third stop.
+
+**What happens when you switch it off?** Only the creation of new batches stops. Everything else follows the rows in the database, so open and accepted batches finish normally.
+
+**Old and new versions run together during a deploy. Is that safe?** The migration only adds things: new columns may be empty, and the old version never reads them. It treats a batched offer as a normal offer, which is what it is. One small gap: the old version does not close B's offer when A is collected, but the new worker's sweep does, within about 2 seconds. Until then the rider could still accept B through the old version. That exists only during a deploy.
+
+**How much does it save?** In a simulated city built so that orders often fit (6 restaurants, neighbours ordering together), 83 pairs of orders shared a trip: 84 km from restaurant to customer instead of 149 km. In our normal simulation, where customers live anywhere, we calculated only a few percent. The saving depends on the city, not on the code.
+
+**How did you test the deploy?** We started the old version alone, added the new one while orders were running, stopped the old one, and then switched batching off with 37 batch offers unfinished. All 300 orders were delivered, and 140 checks of the database during the run found no wrong load and no broken batch.
+
+**What does the second customer see?** An ETA that includes the first stop, and a new one as soon as the first order is delivered. Never the other order or its address. They can see on the map that the rider stops somewhere, which every delivery app shows too.
+
+### They may go further
+
+- Why not three orders? (Two stops have two possible orders, three have six, and the last customer waits even longer. The value drops while the work grows.)
+- What did your tests miss at first? (Three broken protections went unnoticed. One was the exact load check. We added tests until every deliberate breakage was caught.)
+- Is it a real optimiser? (No. It looks at one order at a time. A larger service would collect orders for some seconds and solve them together.)
+
 ## Important concepts notebook
 
 Read a line, then find it in the code and say what would break without it.
@@ -309,6 +360,9 @@ Read a line, then find it in the code and say what would break without it.
 - **Partial unique index**: a uniqueness rule for only some rows. One live offer per order, in `migrations/004_dispatch.sql`.
 - **Deadlock**: A waits for B while B waits for A. Always locking in the same order prevents it.
 - **Version number**: a counter that says which copy is newer when time cannot be trusted. `migrations/005_order_version.sql`.
+- **SKIP LOCKED**: take the row if it is free, otherwise move on instead of waiting. `save` in `src/batches.ts`.
+- **Expand-only migration**: add, never rename or remove, so the version before keeps working on the same tables.
+- **Lock timeout**: a migration that waits too long for a table gives up, because everyone else queues behind it.
 
 ### Reliability
 
@@ -318,6 +372,8 @@ Read a line, then find it in the code and say what would break without it.
 - **At-most-once**: Pub/Sub may lose a message, so something must repair it. Ours is the snapshot and the refresh.
 - **Race condition**: the result depends on who is a millisecond faster. Locks and "newer wins" remove the luck.
 - **Defence in depth**: the code prevents the mistake, and a database rule catches it if the code is wrong.
+- **Feature flag**: a switch for new behaviour. It must be safe to turn off while work is half done.
+- **Rolling deploy**: old and new versions run side by side for a moment, so both must understand the same data.
 - **Mutation check**: break a protection on purpose and see that a test fails. If none does, the test is missing.
 
 ### Security

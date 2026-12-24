@@ -3,7 +3,7 @@ import { orderChannel, riderChannel } from './announce.ts';
 import { config } from './config.ts';
 import { pool } from './db.ts';
 import { AppError } from './errors.ts';
-import { etaSeconds } from './eta.ts';
+import { etaSeconds, sharedEtaSeconds } from './eta.ts';
 import type { Status } from './order-state.ts';
 import { getRiderLocation, OFFLINE_AFTER_MS, type RiderPosition } from './rider-locations.ts';
 import type { Location } from './schemas.ts';
@@ -13,7 +13,10 @@ const STALE_AFTER_MS = 20_000; // riders ping every 5 s, so this is about four m
 type TrackedOrder = {
   id: string; version: number; status: Status; rider_id: string | null;
   restaurant: Location; drop: Location; steps: Status[]; // every status so far, oldest first
+  partner?: Partner;
 };
+/** The other order of a batch. Used only to calculate the ETA; its customer's details are never sent. */
+type Partner = { version: number; status: Status; rider_id: string | null; goesFirst: boolean; restaurant: Location; drop: Location };
 type Position = RiderPosition & { riderId: string };
 type Watcher = { send(message: TrackingMessage, id?: string): void; end(): void };
 /** One order that at least one person on this process is watching. */
@@ -44,11 +47,20 @@ function freshnessOf(order: TrackedOrder | undefined, position: Position | undef
   return age >= OFFLINE_AFTER_MS ? 'none' : age >= STALE_AFTER_MS ? 'stale' : 'fresh';
 }
 
+function etaOf(order: TrackedOrder, rider: Location, status: Status): number {
+  const p = order.partner;
+  const pickedUp = status === 'PICKED_UP';
+  if (!p || p.rider_id !== order.rider_id || !riderIsShared(p.status)) return etaSeconds(rider, order.restaurant, order.drop, pickedUp);
+  const mine = { ...order, pickedUp };
+  const other = { ...p, pickedUp: p.status === 'PICKED_UP' };
+  return p.goesFirst ? sharedEtaSeconds(rider, [other, mine])[1]! : sharedEtaSeconds(rider, [mine, other])[0]!;
+}
+
 function describe(type: TrackingMessage['type'], order: TrackedOrder, position: Position | undefined, status = order.status): TrackingMessage {
   const now = Date.now();
   const known = riderIsShared(status) ? freshnessOf(order, position, now) : 'none';
   const at = known === 'none' ? null : position!;
-  const eta = at && etaSeconds(at, order.restaurant, order.drop, status === 'PICKED_UP');
+  const eta = at && etaOf(order, at, status);
   return {
     type, order_id: order.id, status, rider_id: order.rider_id,
     rider_location: at && { lat: at.lat, lng: at.lng, updated_at: new Date(at.at).toISOString(), stale: known === 'stale' },
@@ -68,11 +80,21 @@ export async function readTracking(orderId: string): Promise<TrackingMessage> {
 async function readOrders(ids: string[]): Promise<TrackedOrder[]> {
   const { rows } = await pool.query(
     `SELECT o.id, o.version, o.status, o.rider_id, o.drop_lat, o.drop_lng, u.lat, u.lng,
-            ARRAY(SELECT e.to_status FROM order_events e WHERE e.order_id = o.id ORDER BY e.id) AS steps
-       FROM orders o JOIN users u ON u.id = o.restaurant_id WHERE o.id = ANY($1::uuid[])`, [ids]);
+            ARRAY(SELECT e.to_status FROM order_events e WHERE e.order_id = o.id ORDER BY e.id) AS steps, to_json(p) AS partner
+       FROM orders o JOIN users u ON u.id = o.restaurant_id
+       LEFT JOIN LATERAL (
+         SELECT x.version, x.status, x.rider_id, theirs.batch_position = 1 AS goes_first, x.drop_lat, x.drop_lng, r.lat, r.lng
+           FROM offers mine JOIN offers theirs ON theirs.batch_id = mine.batch_id AND theirs.id <> mine.id
+           JOIN orders x ON x.id = theirs.order_id JOIN users r ON r.id = x.restaurant_id
+          WHERE mine.order_id = o.id AND mine.batch_id IS NOT NULL) p ON true
+      WHERE o.id = ANY($1::uuid[])`, [ids]);
   return rows.map((r) => ({
     id: r.id, version: r.version, status: r.status, rider_id: r.rider_id, steps: r.steps,
     restaurant: { lat: r.lat, lng: r.lng }, drop: { lat: r.drop_lat, lng: r.drop_lng },
+    ...(r.partner && { partner: {
+      version: r.partner.version, status: r.partner.status, rider_id: r.partner.rider_id, goesFirst: r.partner.goes_first,
+      restaurant: { lat: r.partner.lat, lng: r.partner.lng }, drop: { lat: r.partner.drop_lat, lng: r.partner.drop_lng },
+    } }),
   }));
 }
 
@@ -122,7 +144,10 @@ export function createTracker({ refreshMs = 30_000, freshnessMs = 5_000 } = {}) 
   function keepOrder(t: Topic, order: TrackedOrder, positionIsNew: boolean) {
     const before = t.order;
     if (before && order.version <= before.version) {
-      if (positionIsNew) broadcast(t, 'location'); // the refresh found a ping whose message was lost
+      // The order is the same, but the other order of its batch may have moved on, which changes the ETA.
+      const partnerIsNew = order.version === before.version && (order.partner?.version ?? -1) > (before.partner?.version ?? -1);
+      if (partnerIsNew) t.order = order;
+      if (positionIsNew || (partnerIsNew && order.partner!.rider_id === order.rider_id)) broadcast(t, 'location');
       return;
     }
     t.order = order;

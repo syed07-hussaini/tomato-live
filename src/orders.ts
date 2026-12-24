@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { announceOrder } from './announce.ts';
 import type { Actor } from './auth.ts';
+import { updatePartner } from './batches.ts';
 import { pool, withTransaction } from './db.ts';
 import { requestDispatch } from './dispatch-queue.ts';
 import { AppError } from './errors.ts';
@@ -104,6 +105,7 @@ export async function changeStatus(id: string, to: Status, actor: Actor) {
     return toJson(updated!);
   });
   // Both after the commit, so whoever reacts can see the new status. The rider is found in the background.
-  await Promise.all([announceOrder(id), to === 'READY' && requestDispatch(id)]);
+  const [leftBehind] = await Promise.all([updatePartner(id, to), announceOrder(id), to === 'READY' && requestDispatch(id)]);
+  if (leftBehind) await requestDispatch(leftBehind);
   return changed;
 }
