@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { announceOrder } from './announce.ts';
 import { config } from './config.ts';
 import { pool, withTransaction } from './db.ts';
 import { AppError } from './errors.ts';
@@ -111,7 +112,7 @@ const closed = (status: OfferStatus) => new AppError(409, `OFFER_${status}`, `Th
 
 /** Assigns the order to the rider. Repeating a successful accept returns the same result. */
 export async function acceptOffer(riderId: string, offerId: string) {
-  return withLockedOffer(offerId, async (tx, offer) => {
+  const result = await withLockedOffer(offerId, async (tx, offer) => {
     const accepted = { offer_id: offerId, order_id: offer.order_id, status: 'ACCEPTED' as const };
     if (offer.status === 'ACCEPTED') return accepted;
     if (offer.status !== 'PENDING') throw closed(offer.status);
@@ -126,6 +127,8 @@ export async function acceptOffer(riderId: string, offerId: string) {
     if (!assigned.rowCount) throw new AppError(409, 'ORDER_NOT_AVAILABLE', 'The order can no longer be assigned');
     return accepted;
   }, riderId);
+  await announceOrder(result.order_id); // the customer now has a rider to follow
+  return result;
 }
 
 /** The rider says no. Returns the order that needs another rider. */

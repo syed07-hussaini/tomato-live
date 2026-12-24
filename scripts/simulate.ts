@@ -1,8 +1,10 @@
 // Plays a busy city against a running API, through public endpoints only.
 // Usage: npm run simulate -- [api url] [orders] [riders] [seconds]
-// Some riders refuse, ignore the offer, answer too late, or answer twice.
+// Some riders refuse, ignore the offer, answer too late, or answer twice. Every customer follows their order live.
+// TRACK_URL sends the live streams to a second API process.
 import { randomUUID } from 'node:crypto';
 import { sign } from '../src/webhook-signature.ts';
+import { trackOrder } from './track.ts';
 
 const [url = 'http://localhost:4000', orderCount = '300', riderCount = '100', seconds = '120'] = process.argv.slice(2);
 const secret = process.env.PAYMENT_WEBHOOK_SECRET;
@@ -44,6 +46,12 @@ const acceptedBy = new Map<string, Set<string>>(); // order -> every rider told 
 const readyAt = new Map<string, number>();
 const firstOffer = new Map<string, number>();
 const delivered = new Set<string>();
+const streams: Promise<unknown>[] = [];
+const pingSent = new Map<number, number>(); // latitude -> when the rider sent it; random, so it identifies the ping
+const pingDelays: number[] = [];
+let streamsFinished = 0;
+let reconnects = 0;
+const stopStreams = new AbortController();
 const answers = { accepted: 0, refused: 0, ignored: 0, late: 0, twice: 0 };
 let lateAccepted = 0;
 let overCapacity = 0;
@@ -57,6 +65,24 @@ async function customer(i: number) {
     { 'idempotency-key': randomUUID() });
   if (order.status !== 201) return note(`order not created: ${order.status} ${order.code}`);
   const id = order.body.id as string;
+  const seen: string[] = [];
+  streams.push(trackOrder(process.env.TRACK_URL ?? url, id, who.token, {
+    signal: stopStreams.signal,
+    onWait: () => { reconnects++; },
+    onMessage: (m) => {
+      if (m.order_id !== id) note('LEAK: message about another order');
+      if (m.rider_id && acceptedBy.has(id) && !acceptedBy.get(id)!.has(m.rider_id)) note('stream names the wrong rider');
+      if (m.rider_location && !m.rider_id) note('location without a rider');
+      if (seen.at(-1) !== m.status) seen.push(m.status);
+      const sent = m.type === 'location' && pingSent.get(m.rider_location?.lat);
+      if (sent) pingDelays.push(performance.now() - sent);
+    },
+  }).then((end) => {
+    const order = ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED'];
+    const places = seen.map((s) => order.indexOf(s));
+    if (places.some((p, i) => i > 0 && p <= places[i - 1]!)) note(`stream went backwards: ${seen}`);
+    if (end === 'finished' && seen.at(-1) === 'DELIVERED') streamsFinished++; else note(`stream ended as ${end} at ${seen.at(-1)}`);
+  }));
   const event = { id: `evt_${randomUUID()}`, type: 'payment.succeeded', data: { order_id: id, amount: order.body.total } };
   const paid = await call('POST', '/api/payments/webhook', undefined, event, { 'x-signature': sign(secret!, Buffer.from(JSON.stringify(event))) });
   if (paid.status !== 200) note(`payment refused: ${paid.status}`);
@@ -105,6 +131,7 @@ async function rider(me: Person & { capacity: number }) {
     await sleep(between(0, 5000));
     while (!done) {
       at.lat += between(-0.0003, 0.0003); at.lng += between(-0.0003, 0.0003);
+      pingSent.set(at.lat, performance.now());
       await call('POST', `/api/riders/${me.id}/location`, me, at);
       await sleep(5000);
     }
@@ -134,7 +161,8 @@ while (delivered.size < readyAt.size && performance.now() < giveUp) await sleep(
 const took = (performance.now() - started) / 1000;
 done = true;
 clearInterval(progress);
-await Promise.all(everyone);
+setTimeout(() => stopStreams.abort(), 35_000).unref(); // longer than the longest reconnect wait
+await Promise.all([...everyone, ...streams]);
 
 const at = (values: number[], q: number) => Math.round(values.sort((a, b) => a - b)[Math.floor(values.length * q)] ?? NaN);
 const waits = [...firstOffer].flatMap(([id, t]) => (readyAt.has(id) ? [t - readyAt.get(id)!] : []));
@@ -145,8 +173,11 @@ console.log(JSON.stringify({
   answers, seconds: Math.round(took),
   ready_to_offer_seen_ms: { p50: at(waits, 0.5), p95: at(waits, 0.95), max: at(waits, 0.9999) },
   requests: latencies.length, request_ms: { p50: at(latencies, 0.5), p99: at(latencies, 0.99) },
+  live_streams: { finished: streamsFinished, reconnects, pings_seen: pingDelays.length,
+    ping_to_customer_ms: { p50: at(pingDelays, 0.5), p95: at(pingDelays, 0.95), p99: at(pingDelays, 0.99) } },
   problems: Object.fromEntries(problems),
 }, null, 2));
-const ok = !doubles && !overCapacity && !lateAccepted && delivered.size === Number(orderCount);
+const ok = !doubles && !overCapacity && !lateAccepted && delivered.size === Number(orderCount)
+  && streamsFinished === Number(orderCount) && ![...problems.keys()].some((p) => /LEAK|wrong rider|backwards/.test(p));
 console.log(ok ? 'PASS' : 'FAIL');
 process.exit(ok ? 0 : 1);

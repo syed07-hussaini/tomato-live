@@ -42,7 +42,7 @@ export const riderRoutes: FastifyPluginAsyncZod = async (app) => {
     assertSelf(req.params.id, req.user);
     const found = await getRiderLocation(req.params.id);
     if (!found) return { online: false, location: null, last_seen_at: null };
-    return { online: true, location: { lat: found.lat, lng: found.lng }, last_seen_at: found.seenAt.toISOString() };
+    return { online: true, location: { lat: found.lat, lng: found.lng }, last_seen_at: new Date(found.at).toISOString() };
   });
 
   app.get('/api/riders/:id/offers', {

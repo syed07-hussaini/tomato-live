@@ -1,3 +1,4 @@
+import { riderChannel } from './announce.ts';
 import { redis } from './redis.ts';
 import type { Location } from './schemas.ts';
 
@@ -9,26 +10,37 @@ const SEEN = 'riders:seen';
 
 export const OFFLINE_AFTER_MS = 60_000;
 
-/** Saves a batch of positions in one round trip. MULTI makes both keys change together. */
-export async function savePings(pings: ({ riderId: string } & Location)[], now = Date.now()) {
+/** A position and the Redis time, in ms, at which it was saved. */
+export type RiderPosition = Location & { at: number };
+
+// Save and announce as one step inside Redis. The time comes from Redis too, so all API processes share one clock
+// and announcements go out in exactly the order the positions were saved.
+const SAVE = `
+  local now = ARGV[1]
+  if now == '' then
+    local t = redis.call('TIME')
+    now = string.format('%.0f', t[1] * 1000 + math.floor(t[2] / 1000))
+  end
+  for i = 2, #ARGV, 3 do
+    local id, lat, lng = ARGV[i], ARGV[i + 1], ARGV[i + 2]
+    redis.call('GEOADD', KEYS[1], lng, lat, id) -- Redis wants longitude first
+    redis.call('ZADD', KEYS[2], now, id)
+    redis.call('PUBLISH', '${riderChannel('')}' .. id, '{"lat":' .. lat .. ',"lng":' .. lng .. ',"at":' .. now .. '}')
+  end`;
+
+/** Saves a batch of positions in one round trip. Tests pass `now` to make a position look old. */
+export async function savePings(pings: ({ riderId: string } & Location)[], now?: number) {
   if (!pings.length) return;
-  const tx = redis.multi();
-  for (const { riderId, lat, lng } of pings) {
-    tx.geoadd(GEO, lng, lat, riderId); // Redis wants longitude first
-    tx.zadd(SEEN, now, riderId);
-  }
-  const results = await tx.exec();
-  const failed = results?.find(([err]) => err);
-  if (!results || failed) throw failed?.[0] ?? new Error('Redis did not save the location');
+  await redis.eval(SAVE, 2, GEO, SEEN, now ?? '', ...pings.flatMap((p) => [p.riderId, p.lat, p.lng]));
 }
 
 const isOnline = (seen: string | null | undefined, now: number) => seen != null && now - Number(seen) < OFFLINE_AFTER_MS;
 
 /** The rider's position, or null when offline. */
-export async function getRiderLocation(riderId: string, now = Date.now()): Promise<(Location & { seenAt: Date }) | null> {
+export async function getRiderLocation(riderId: string, now = Date.now()): Promise<RiderPosition | null> {
   const [seen, [position]] = await Promise.all([redis.zscore(SEEN, riderId), redis.geopos(GEO, riderId)]);
   if (!isOnline(seen, now) || !position) return null;
-  return { lng: Number(position[0]), lat: Number(position[1]), seenAt: new Date(Number(seen)) };
+  return { lng: Number(position[0]), lat: Number(position[1]), at: Number(seen) };
 }
 
 /** Online riders within the radius, nearest first. */

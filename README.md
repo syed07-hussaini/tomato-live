@@ -4,7 +4,7 @@ Order dispatch and live tracking backend: Node + TypeScript, Fastify, Postgres, 
 
 Live: https://tomato-live-production-b4499c05.up.railway.app ([docs](https://tomato-live-production-b4499c05.up.railway.app/docs), [health](https://tomato-live-production-b4499c05.up.railway.app/health))
 
-Status: login, roles, orders, idempotency, payments, rider locations and dispatch work. Tracking and AI support are not built yet.
+Status: login, roles, orders, idempotency, payments, rider locations, dispatch and live tracking work. AI support is not built yet.
 
 ## Run it locally
 
@@ -35,7 +35,10 @@ One Docker image runs as two processes.
 | `src/orders.ts` | Create, read and move orders |
 | `src/offers.ts` | Dispatch rules: offer, accept, reject, expire, and each rider's load |
 | `src/dispatch-queue.ts` | Queue, worker and recovery sweep around those rules |
-| `src/rider-locations.ts` | Rider positions in Redis: save, nearest, offline sweep |
+| `src/rider-locations.ts` | Rider positions in Redis: save and announce, nearest, offline sweep |
+| `src/tracking.ts` | Follows orders for everyone connected to this process |
+| `src/announce.ts` | Redis channels that carry news between processes |
+| `src/eta.ts` | Distance and arrival estimate |
 | `src/webhook-signature.ts` | Signs and verifies payment messages |
 | `src/payments.ts` | Applies a verified payment once |
 | `src/routes/` | HTTP routes and their schemas |
@@ -84,4 +87,31 @@ When an order becomes READY the API adds a job to a Redis queue and answers. The
 - With no rider available the order stays READY and is retried every 2 seconds.
 - Postgres decides everything; the queue only wakes the worker. The same 2 second sweep repairs whatever a crash or a lost job left undone.
 
-`npm run simulate -- [url] [orders] [riders] [seconds]` plays a busy city through the public API and counts double assignments and riders over capacity. It needs `EVAL_HOOKS=true` and the server's `PAYMENT_WEBHOOK_SECRET`.
+`npm run simulate -- [url] [orders] [riders] [seconds]` plays a busy city through the public API, with every customer following their order live. It counts double assignments, riders over capacity and tracking mistakes. It needs `EVAL_HOOKS=true` and the server's `PAYMENT_WEBHOOK_SECRET`.
+
+## Live tracking
+
+`GET /api/orders/:id/track` is a Server-Sent Events stream for the order's customer, restaurant, rider, or an admin. Send the token in the `Authorization` header.
+
+```sh
+curl -N -H "Authorization: Bearer <token>" <url>/api/orders/<order id>/track
+npm run track -- <order id> <token> [url]   # reconnects by itself
+```
+
+Every event's `data` is the full current state:
+
+```json
+{ "type": "location", "order_id": "...", "status": "PICKED_UP", "rider_id": "...",
+  "rider_location": { "lat": 12.97, "lng": 77.59, "updated_at": "...", "stale": false },
+  "eta_seconds": 234, "eta_at": "...", "sent_at": "..." }
+```
+
+- `type` is `snapshot` (always first), `status` or `location`. The stream ends after DELIVERED or CANCELLED, or when the token expires.
+- `rider_location` and `eta_seconds` are null until a rider accepts, and when the rider has been silent for 60 seconds. `stale` means no ping for 20 seconds.
+- After a disconnect, connect again: the first event is a fresh snapshot, so nothing needs replaying. A client that already has the final state (`Last-Event-ID`) gets 204.
+- A `: keep-alive` comment comes every 15 seconds. The host ends any request after 15 minutes, so clients must reconnect.
+- One user can hold 50 streams per API process.
+
+**ETA** = straight-line distance x 1.3 at 20 km/h. Before pickup it covers rider to restaurant, 2 minutes at the counter, and restaurant to customer. Known limits: 1.3 and 20 km/h are assumptions, there is no traffic data, and a second order on the same trip is not counted.
+
+Browsers' `EventSource` cannot send an `Authorization` header. Use `fetch` and read the stream, as `scripts/track.ts` does. Tokens in the URL are not supported because URLs end up in logs.

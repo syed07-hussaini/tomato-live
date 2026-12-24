@@ -15,6 +15,7 @@ import { evalRoutes } from './routes/eval.ts';
 import { orderRoutes } from './routes/orders.ts';
 import { paymentRoutes } from './routes/payments.ts';
 import { riderRoutes } from './routes/riders.ts';
+import { trackingRoutes } from './routes/tracking.ts';
 
 /** Builds the app without listening on a port, so tests can call it directly. */
 export async function buildApp({ logger = true } = {}) {
@@ -70,6 +71,7 @@ export async function buildApp({ logger = true } = {}) {
   await app.register(orderRoutes);
   await app.register(paymentRoutes);
   await app.register(riderRoutes);
+  await app.register(trackingRoutes);
   if (config.EVAL_HOOKS) await app.register(evalRoutes);
 
   return app;

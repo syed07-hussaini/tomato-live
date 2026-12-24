@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { announceOrder } from './announce.ts';
 import type { Actor } from './auth.ts';
 import { pool, withTransaction } from './db.ts';
 import { requestDispatch } from './dispatch-queue.ts';
@@ -102,7 +103,7 @@ export async function changeStatus(id: string, to: Status, actor: Actor) {
     if (to === 'DELIVERED') await releaseSlot(tx, order.rider_id!);
     return toJson(updated!);
   });
-  // After the commit, so the worker can see the new status. The rider is found in the background.
-  if (to === 'READY') await requestDispatch(id);
+  // Both after the commit, so whoever reacts can see the new status. The rider is found in the background.
+  await Promise.all([announceOrder(id), to === 'READY' && requestDispatch(id)]);
   return changed;
 }

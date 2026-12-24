@@ -115,13 +115,119 @@ The code is `src/offers.ts` (the rules) and `src/dispatch-queue.ts` (what trigge
 | Accepted, picked up | no change |
 | Rejected, expired, cancelled, delivered | -1 |
 
-### Concepts to learn from this module
+## M5: live tracking and ETA
 
-- **Row lock** (`FOR UPDATE`): others who want this row wait until I commit.
-- **Atomic update**: check and change in one statement, so nothing fits in between.
-- **Partial unique index**: a uniqueness rule for only some rows, here only live offers.
-- **Defence in depth**: the code prevents the mistake, and a database rule catches it if the code is wrong.
-- **Idempotent**: doing it twice has the same result as doing it once.
-- **At-least-once delivery**: a queue may repeat a job, so jobs must be idempotent.
+| File | What to look at |
+|---|---|
+| `src/tracking.ts` | `join` (connect), `takeIn`, `keepOrder`, `keepPosition` (newer wins), `refreshAll`, `release` |
+| `src/routes/tracking.ts` | Permission, SSE format, heartbeat, token expiry, limits, clean-up |
+| `src/announce.ts` | The two channels: `order-changed:<id>` and `rider-moved:<id>` |
+| `src/rider-locations.ts` | `SAVE`: store the ping and announce it in one step |
+| `src/eta.ts` | The whole ETA calculation |
+| `migrations/005_order_version.sql` | The version number and why it exists |
+| `scripts/track.ts` | A client with backoff and jitter |
+
+### The path of one ping
+
+1. The rider posts a location to any API process.
+2. A small Lua script in Redis stores the position and publishes it on `rider-moved:<rider>`.
+3. Every API process with a customer watching that rider's order receives it. The others never see it.
+4. That process checks it is newer than what it has, computes the ETA, and writes one event to each watcher. Postgres is not touched.
+
+### The path of one status change
+
+1. The change commits in Postgres, and a trigger raises the order's `version`.
+2. The API publishes "this order changed", without any details.
+3. Each process with watchers reads the order once and sends it to all of them.
+
+### Questions
+
+**Why SSE and not WebSocket?** Tracking goes one way, from server to customer; riders already send pings with normal requests. SSE is plain HTTP, so login, errors and logging work as everywhere else, and it needs no package. WebSocket would win if the customer had to send a lot too, such as chat.
+
+**The customer is connected to server A and the rider pings server B. How does it arrive?** Through Redis Pub/Sub. B publishes, and A is subscribed because it has a watcher. The simulator ran exactly this way: pings to one process, streams from another.
+
+**You subscribe first and then read. Can an old snapshot overwrite something newer?** No. Nothing is taken by arrival order. An order row counts only if its version is higher, and a position only if its Redis time is later. What arrives during the read is kept, and the snapshot is built from the newest of both.
+
+**Why not read first and then subscribe?** A change between the two would be lost, and nobody would know. Subscribing first can only give us something twice, and "newer wins" drops the repeat.
+
+**Why a version and not updated_at?** `now()` is when a transaction started. Change A can start first, wait behind B's lock, and commit last with the earlier time. By time, we would throw away the newest status. The version is raised while holding the row lock, so it follows the real order. A test shows `updated_at` going backwards while the version does not.
+
+**Why a trigger for the version?** No UPDATE can forget it, including code written later.
+
+**Why does the time of a ping come from Redis?** Two servers' clocks can differ. One clock means "later" always means later.
+
+**Redis Pub/Sub does not store messages. What if one is lost?** Three repairs: every connection starts with a fresh snapshot, every process re-reads all its watched orders in one query every 30 seconds, and it does the same right after its Redis connection returns.
+
+**Is that 30 second query not polling?** It is one query per process, not per customer. It is the safety net; the news itself travels by Pub/Sub.
+
+**Two status changes happen almost together. Does the customer see both?** Yes. We read the list of steps with the order and send every step not sent yet. A step on the way carries no event id, because the id means "I have everything up to here".
+
+**What is Last-Event-ID for?** The usual use is replaying missed events. We don't need that, because the snapshot replaces them. We use it once: a client that already has DELIVERED gets 204, which tells browsers to stop reconnecting. It never skips the permission check.
+
+**How does reconnecting work?** The client waits a random time up to 1 s, then 2 s, 4 s, and so on to 30 s. Doubling gives a struggling server room. Randomness stops thousands of clients from returning in the same second. It gives up on 401, 403 and 404, because asking again cannot fix those. Our server cannot force other clients to do this, so it makes any reconnect safe instead.
+
+**How is the ETA calculated?** Straight-line distance x 1.3 for bends in the road, at 20 km/h. Before pickup: rider to restaurant, 2 minutes, restaurant to customer. These are assumptions. A real product would use a routing service or learn speeds from past deliveries.
+
+**The rider's phone goes silent. What does the customer see?** After 20 seconds the last position is marked `stale`. After 60 seconds position and ETA become null. We never show an old position as if it were current. No message arrives in this case, so a timer checks every 5 seconds.
+
+**Can a customer keep following the rider after delivery?** No. Position is included only while the order is READY or PICKED_UP, the final message has none, and the stream ends.
+
+**The token expires while the stream is open?** A timer closes the stream at that moment. The reconnect then gets 401.
+
+**How do you avoid leaks when phones just disappear?** The heartbeat every 15 seconds makes a dead connection fail, which fires `close`. That removes the watcher; when the last one leaves, we unsubscribe. A test checks in Redis that the listener count returns to 0.
+
+**One very slow client?** Unsent data would pile up in our memory. Above 64 KB we cut it off. It reconnects and gets a fresh snapshot.
+
+**Why did deploys need special care?** Shutdown waits for open requests, and a stream never finishes by itself. So we end all streams first.
+
+**How does it scale?** More API processes, each with one Redis subscription connection however many customers it has. Five people watching one order cost one subscription. The next limit is Redis: with ordinary Pub/Sub, all messages go through one server. After that, split the channels by city or use Redis Cluster's sharded Pub/Sub.
+
+### They may go further
+
+- What happens to a customer's stream when only their API process crashes? (It breaks, the client returns to another process, and gets a snapshot. We killed that process in the simulation.)
+- What would you change to replay every event? (Redis Streams, which store messages, with the event id as the position.)
+- What does a restaurant see on this endpoint? (The same as the customer.)
+- What breaks if you remove the `preClose` hook? (A deploy hangs until the host kills the process.)
+
+## Important concepts notebook
+
+Read a line, then find it in the code and say what would break without it.
+
+### Database
+
+- **Transaction**: several changes that all happen or all don't. `withTransaction` in `src/db.ts`.
+- **Row lock** (`FOR UPDATE`): others who want this row wait until I commit. `changeStatus` in `src/orders.ts`.
+- **Atomic update**: check and change in one statement, so nothing fits in between. `load = load + 1 WHERE load < capacity` in `src/offers.ts`.
+- **Partial unique index**: a uniqueness rule for only some rows. One live offer per order, in `migrations/004_dispatch.sql`.
+- **Deadlock**: A waits for B while B waits for A. Always locking in the same order prevents it.
+- **Version number**: a counter that says which copy is newer when time cannot be trusted. `migrations/005_order_version.sql`.
+
+### Reliability
+
+- **Idempotent**: doing it twice has the same result as doing it once. Orders, payments and accepts all are.
 - **Source of truth**: Postgres decides, Redis helps it go fast.
-- **Mutation check**: break a protection on purpose and see that a test fails. We did this for six protections.
+- **At-least-once**: a queue may repeat a job, so jobs must be idempotent.
+- **At-most-once**: Pub/Sub may lose a message, so something must repair it. Ours is the snapshot and the refresh.
+- **Race condition**: the result depends on who is a millisecond faster. Locks and "newer wins" remove the luck.
+- **Defence in depth**: the code prevents the mistake, and a database rule catches it if the code is wrong.
+- **Mutation check**: break a protection on purpose and see that a test fails. If none does, the test is missing.
+
+### Security
+
+- **Authentication and authorization**: who are you (401), and may you do this (403).
+- **JWT**: a signed note saying who you are. Anyone can read it, nobody can change it.
+- **HMAC signature**: proof that a message comes from someone who knows the secret, and is unchanged.
+
+### Real time
+
+- **Persistent connection**: one connection that stays open, so the server can speak first. The opposite is polling: asking "anything new?" again and again.
+- **Server-Sent Events**: a normal HTTP response that never finishes. The server keeps adding `data: ...` followed by an empty line. One direction, text only.
+- **WebSocket**: starts as HTTP, then becomes a two-way channel with its own rules. More power, more to build: reconnecting, heartbeats, login.
+- **Event-driven**: parts announce what happened, and whoever cares reacts. The ping route does not know who is watching.
+- **Redis Pub/Sub**: a radio station. You hear what is sent while you listen, and nothing is recorded.
+- **Fan-out**: one message in, many out. A process receives a ping once and writes it to every watcher.
+- **Heartbeat**: a small regular sign of life. It keeps proxies from closing a quiet connection and reveals dead ones.
+- **Exponential backoff and jitter**: wait longer after each failure, and add randomness so everyone does not return together.
+- **Backpressure**: what to do when the reader is slower than the writer. We cut the reader off, because a reconnect is cheap.
+- **Snapshot and changes**: first the whole picture, then what is new. Sending the full state each time means one lost message cannot leave you wrong for long.
+- **ETA estimation**: distance divided by an assumed speed. Honest when the assumption is stated and no number is shown without data.
