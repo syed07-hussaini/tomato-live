@@ -13,7 +13,7 @@ export function meters(a: Location, b: Location): number {
   return 2 * 6_371_000 * Math.asin(Math.sqrt(h));
 }
 
-const travelSeconds = (from: Location, to: Location) => (meters(from, to) * ROAD_FACTOR) / METERS_PER_SECOND;
+export const travelSeconds = (from: Location, to: Location) => (meters(from, to) * ROAD_FACTOR) / METERS_PER_SECOND;
 
 /** Seconds until the food arrives. Before pickup the rider still has to go to the restaurant first. */
 export function etaSeconds(rider: Location, restaurant: Location, drop: Location, pickedUp: boolean): number {

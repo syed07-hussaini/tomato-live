@@ -4,7 +4,7 @@ Order dispatch and live tracking backend: Node + TypeScript, Fastify, Postgres, 
 
 Live: https://tomato-live-production-b4499c05.up.railway.app ([docs](https://tomato-live-production-b4499c05.up.railway.app/docs), [health](https://tomato-live-production-b4499c05.up.railway.app/health))
 
-Status: login, roles, orders, idempotency, payments, rider locations, dispatch and live tracking work. AI support is not built yet.
+Status: login, roles, orders, idempotency, payments, rider locations, dispatch, live tracking and AI support work.
 
 ## Run it locally
 
@@ -41,6 +41,9 @@ One Docker image runs as two processes.
 | `src/eta.ts` | Distance and arrival estimate |
 | `src/webhook-signature.ts` | Signs and verifies payment messages |
 | `src/payments.ts` | Applies a verified payment once |
+| `src/support.ts` | Support answers: tools, approved sentences, checks, and rules when Gemini fails |
+| `src/gemini.ts` | The only file that talks to Google: time limit, retry, circuit breaker |
+| `src/delays.ts` | Why an order is late, and the ops report |
 | `src/routes/` | HTTP routes and their schemas |
 | `src/db.ts` | Postgres pool and `withTransaction` |
 | `src/redis.ts` | Redis connection |
@@ -115,3 +118,42 @@ Every event's `data` is the full current state:
 **ETA** = straight-line distance x 1.3 at 20 km/h. Before pickup it covers rider to restaurant, 2 minutes at the counter, and restaurant to customer. Known limits: 1.3 and 20 km/h are assumptions, there is no traffic data, and a second order on the same trip is not counted.
 
 Browsers' `EventSource` cannot send an `Authorization` header. Use `fetch` and read the stream, as `scripts/track.ts` does. Tokens in the URL are not supported because URLs end up in logs.
+
+## AI support
+
+```sh
+curl -X POST <url>/api/support/ask -H "Authorization: Bearer <customer token>" -H "Content-Type: application/json" \
+  -d '{ "question": "why is it late?", "order_id": "<order id>" }'
+```
+
+```json
+{ "answer": "The restaurant has accepted your order and is preparing it. The delay is in the kitchen: preparing the food took 34 minutes so far, and we expect at most 20 minutes.",
+  "order_id": "...", "status": "ACCEPTED", "eta_minutes": null, "rider_location": "none",
+  "delay": { "late": true, "category": "KITCHEN_SLOW", "minutes": 14 },
+  "source": "ai", "tools_used": ["get_order_status", "get_delay_evidence"], "fallback_reason": null }
+```
+
+- `order_id` is optional. Without it: the order you asked about last, or your newest active one.
+- **Gemini writes no text.** It calls three tools (`get_order_status`, `get_rider_eta`, `get_delay_evidence`) that read Postgres and Redis, then returns ids of approved sentences and the facts it relied on. Facts that differ from the tool results are rejected. This server writes the sentences from data read again at that moment.
+- **It works without Gemini.** After 8 seconds, a rate limit, an outage, or a wrong or malformed reply, simple keyword rules choose the sentences instead. `source` is then `rules`, and `fallback_reason` says why.
+- **Ownership is checked before Gemini is asked.** The tools take no input, so the model cannot name another order.
+- **What Google receives:** the question with ids, emails and long numbers removed, up to three earlier questions and answers, and the tool results (status, minutes, delay category). No names, locations, items or ids. Personal details typed as ordinary words cannot be recognised. On Gemini's free tier Google may use this data to improve its products; a real service should use the paid tier.
+
+Set `GEMINI_API_KEY` to turn Gemini on.
+
+### Why orders are late
+
+`GET /api/ops/delays?hours=24` shows counts and average delay per category, and the active orders that need attention. Admins see everything, a restaurant only its own orders. Categories come from timestamps, not from AI.
+
+| Category | Evidence | Default limit |
+|---|---|---|
+| `AWAITING_PAYMENT` | placed, not paid | 5 min |
+| `RESTAURANT_SLOW_TO_ACCEPT` | paid, not accepted | 5 min |
+| `KITCHEN_SLOW` | accepted, not ready | 20 min |
+| `NO_RIDER_AVAILABLE` / `RIDERS_DECLINED` | ready, no rider; "declined" after 2 refused or unanswered offers | 3 min |
+| `RIDER_SLOW_TO_PICK_UP` | assigned, not picked up | 10 min |
+| `RIDER_SLOW_ON_ROAD` | picked up, not delivered | our estimate + 10 min |
+| `RIDER_OFFLINE` | a slow pickup or trip, and no ping for 60 seconds | same as the step |
+| `UNKNOWN` | late in total, but no single step explains it | 45 min |
+
+**These limits are our engineering assumptions.** The problem statement gives none. Each can be changed with a `DELAY_...` variable; see `.env.example`.

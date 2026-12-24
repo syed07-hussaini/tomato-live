@@ -3,15 +3,17 @@ import { buildApp } from '../src/app.ts';
 import { signToken } from '../src/auth.ts';
 import { pool } from '../src/db.ts';
 import { closeQueue } from '../src/dispatch-queue.ts';
+import type { Gemini } from '../src/gemini.ts';
 import { migrate } from '../src/migrate.ts';
 import { redis } from '../src/redis.ts';
 
 export type Person = { id: string; token: string };
 export const near = { lat: 12.9716, lng: 77.5946 };
 
-export async function startApp() {
+/** Tests never call the real Gemini: pass a fake, or none. */
+export async function startApp(gemini: Gemini | null = null) {
   await migrate();
-  const app = await buildApp({ logger: false });
+  const app = await buildApp({ logger: false, gemini });
 
   const call = async (method: 'GET' | 'POST', url: string, who?: Person | null, payload?: object, headers = {}) => {
     const options: InjectOptions = { method, url, headers: { ...(who && { authorization: `Bearer ${who.token}` }), ...headers } };

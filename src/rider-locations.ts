@@ -43,6 +43,13 @@ export async function getRiderLocation(riderId: string, now = Date.now()): Promi
   return { lng: Number(position[0]), lat: Number(position[1]), at: Number(seen) };
 }
 
+/** Which of these riders have pinged in the last 60 seconds. */
+export async function onlineRiders(riderIds: string[], now = Date.now()): Promise<Set<string>> {
+  if (!riderIds.length) return new Set();
+  const seen = await redis.zmscore(SEEN, ...riderIds);
+  return new Set(riderIds.filter((_, i) => isOnline(seen[i], now)));
+}
+
 /** Online riders within the radius, nearest first. */
 export async function nearestRiders(from: Location, radiusMeters: number, now = Date.now()) {
   const found = await redis.geosearch(GEO, 'FROMLONLAT', from.lng, from.lat, 'BYRADIUS', radiusMeters, 'm', 'ASC', 'WITHDIST') as [string, string][];

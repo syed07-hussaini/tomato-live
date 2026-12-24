@@ -14,6 +14,7 @@ type TrackedOrder = {
   id: string; version: number; status: Status; rider_id: string | null;
   restaurant: Location; drop: Location; steps: Status[]; // every status so far, oldest first
 };
+type Position = RiderPosition & { riderId: string };
 type Watcher = { send(message: TrackingMessage, id?: string): void; end(): void };
 /** One order that at least one person on this process is watching. */
 type Topic = {
@@ -22,7 +23,7 @@ type Topic = {
   listening: Promise<unknown>;
   watchers: Set<Watcher>;
   order?: TrackedOrder;
-  position?: RiderPosition & { riderId: string };
+  position?: Position;
   lastFreshness?: string;
 };
 
@@ -35,6 +36,34 @@ export type TrackingMessage = {
 
 export const isFinished = (status: Status) => status === 'DELIVERED' || status === 'CANCELLED';
 const riderIsShared = (status: Status) => status === 'READY' || status === 'PICKED_UP';
+
+/** What we may say about the rider: nothing, a current position, or an old one. */
+function freshnessOf(order: TrackedOrder | undefined, position: Position | undefined, now = Date.now()): 'none' | 'fresh' | 'stale' {
+  if (!order || !position || position.riderId !== order.rider_id || !riderIsShared(order.status)) return 'none';
+  const age = now - position.at;
+  return age >= OFFLINE_AFTER_MS ? 'none' : age >= STALE_AFTER_MS ? 'stale' : 'fresh';
+}
+
+function describe(type: TrackingMessage['type'], order: TrackedOrder, position: Position | undefined, status = order.status): TrackingMessage {
+  const now = Date.now();
+  const known = riderIsShared(status) ? freshnessOf(order, position, now) : 'none';
+  const at = known === 'none' ? null : position!;
+  const eta = at && etaSeconds(at, order.restaurant, order.drop, status === 'PICKED_UP');
+  return {
+    type, order_id: order.id, status, rider_id: order.rider_id,
+    rider_location: at && { lat: at.lat, lng: at.lng, updated_at: new Date(at.at).toISOString(), stale: known === 'stale' },
+    eta_seconds: eta, eta_at: eta === null ? null : new Date(now + eta * 1000).toISOString(),
+    sent_at: new Date(now).toISOString(),
+  };
+}
+
+/** The same picture a tracking customer gets, once. */
+export async function readTracking(orderId: string): Promise<TrackingMessage> {
+  const [order] = await readOrders([orderId]);
+  if (!order) throw new AppError(404, 'ORDER_NOT_FOUND', 'No order with this id');
+  const p = order.rider_id && riderIsShared(order.status) ? await getRiderLocation(order.rider_id) : null;
+  return describe('snapshot', order, p ? { ...p, riderId: order.rider_id! } : undefined);
+}
 
 async function readOrders(ids: string[]): Promise<TrackedOrder[]> {
   const { rows } = await pool.query(
@@ -69,27 +98,8 @@ export function createTracker({ refreshMs = 30_000, freshnessMs = 5_000 } = {}) 
 
   // --- What we send ---
 
-  function freshness(t: Topic, now = Date.now()): 'none' | 'fresh' | 'stale' {
-    const { order, position } = t;
-    if (!order || !position || position.riderId !== order.rider_id || !riderIsShared(order.status)) return 'none';
-    const age = now - position.at;
-    return age >= OFFLINE_AFTER_MS ? 'none' : age >= STALE_AFTER_MS ? 'stale' : 'fresh';
-  }
-
-  function message(t: Topic, type: TrackingMessage['type'], status = t.order!.status): TrackingMessage {
-    const now = Date.now();
-    const order = t.order!;
-    const known = riderIsShared(status) ? freshness(t, now) : 'none';
-    const at = known === 'none' ? null : t.position!;
-    const eta = at && etaSeconds(at, order.restaurant, order.drop, status === 'PICKED_UP');
-    return {
-      type, order_id: order.id, status, rider_id: order.rider_id,
-      rider_location: at && { lat: at.lat, lng: at.lng, updated_at: new Date(at.at).toISOString(), stale: known === 'stale' },
-      eta_seconds: eta, eta_at: eta === null ? null : new Date(now + eta * 1000).toISOString(),
-      sent_at: new Date(now).toISOString(),
-    };
-  }
-
+  const freshness = (t: Topic) => freshnessOf(t.order, t.position);
+  const message = (t: Topic, type: TrackingMessage['type'], status?: Status) => describe(type, t.order!, t.position, status);
   const eventId = (t: Topic) => `${t.order!.version}-${isFinished(t.order!.status) ? 0 : t.position?.at ?? 0}`;
 
   function broadcast(t: Topic, type: 'status' | 'location', status?: Status) {

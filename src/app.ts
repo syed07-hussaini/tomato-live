@@ -11,14 +11,19 @@ import { config } from './config.ts';
 import { AppError } from './errors.ts';
 import { checkHealth } from './health.ts';
 import { authRoutes } from './routes/auth.ts';
+import { createGemini, type Gemini } from './gemini.ts';
 import { evalRoutes } from './routes/eval.ts';
 import { orderRoutes } from './routes/orders.ts';
 import { paymentRoutes } from './routes/payments.ts';
 import { riderRoutes } from './routes/riders.ts';
+import { supportRoutes } from './routes/support.ts';
 import { trackingRoutes } from './routes/tracking.ts';
 
+const geminiFromConfig = () => (config.GEMINI_API_KEY
+  ? createGemini({ apiKey: config.GEMINI_API_KEY, model: config.GEMINI_MODEL, timeoutMs: config.GEMINI_TIMEOUT_MS }) : null);
+
 /** Builds the app without listening on a port, so tests can call it directly. */
-export async function buildApp({ logger = true } = {}) {
+export async function buildApp({ logger = true, gemini = geminiFromConfig() }: { logger?: boolean; gemini?: Gemini | null } = {}) {
   const app = Fastify({ logger }).withTypeProvider<ZodTypeProvider>();
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
@@ -72,6 +77,7 @@ export async function buildApp({ logger = true } = {}) {
   await app.register(paymentRoutes);
   await app.register(riderRoutes);
   await app.register(trackingRoutes);
+  await app.register(supportRoutes, { gemini });
   if (config.EVAL_HOOKS) await app.register(evalRoutes);
 
   return app;

@@ -56,7 +56,7 @@ test('forged messages are refused and change nothing', async () => {
   const forged: [string, string | null][] = [
     ['no header', null], ['empty', ''], ['nonsense', 'abc'], ['no timestamp', good.split(',')[1]!],
     ['wrong secret', sign('whsec_wrong_secret_value', raw)], ['short signature', good.slice(0, -2)],
-    ['too old', sign(secret, raw, now - 301)], ['far future', sign(secret, raw, now + 301)],
+    ['too old', sign(secret, raw, now - 600)], ['far future', sign(secret, raw, now + 600)],
     ['old signature with a new timestamp', `t=${now + 1},${sign(secret, raw, now - 900).split(',')[1]}`],
   ];
   for (const [name, header] of forged) {
@@ -67,6 +67,14 @@ test('forged messages are refused and change nothing', async () => {
   expect((await send({ ...body, data: { order_id: (await place()).id, amount: o.total } }, good)).status).toBe(401);
   expect((await send(JSON.stringify(body) + ' ', good)).status).toBe(401);
   expect(await paymentStatus(o.id)).toBe('PENDING');
+});
+
+test('a message may be 5 minutes off in either direction, and not a second more', () => {
+  const raw = Buffer.from('{}');
+  const now = 1_800_000_000; // a fixed clock, so a slow computer cannot change the result
+  for (const [offset, accepted] of [[0, true], [-300, true], [300, true], [-301, false], [301, false]] as const) {
+    expect([offset, verify(secret, raw, sign(secret, raw, now + offset), now)]).toEqual([offset, accepted]);
+  }
 });
 
 test('the signature is checked on the raw bytes, not on re-formatted JSON', async () => {

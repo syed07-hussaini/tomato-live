@@ -189,6 +189,65 @@ The code is `src/offers.ts` (the rules) and `src/dispatch-queue.ts` (what trigge
 - What does a restaurant see on this endpoint? (The same as the customer.)
 - What breaks if you remove the `preClose` hook? (A deploy hangs until the host kills the process.)
 
+## M7: AI support and delay reasons
+
+| File | What to look at |
+|---|---|
+| `src/support.ts` | The tools, the approved sentences, `chooseByGemini`, `assertGrounded`, `chooseByRules`, `answerQuestion` |
+| `src/gemini.ts` | The only file that talks to Google: time limit, retry, circuit breaker |
+| `src/delays.ts` | `classify`: timestamps in, delay category out |
+| `src/routes/support.ts` | Ownership check before anything else; the ops report |
+| `test/support.test.ts` | A fake Google that lies, breaks and hangs |
+
+### The path of one question
+
+1. The route finds the order and checks that it belongs to this customer. If not: 403, and Gemini hears nothing.
+2. Request 1 to Gemini: the question and three tools. No order data. It must call tools.
+3. Our code runs those tools for this one order, reading Postgres and Redis.
+4. Request 2: Gemini gets the results and returns JSON: which approved sentences fit, and the status, ETA and delay category it relied on.
+5. We compare those facts with what the tools returned. Any difference and we drop the reply.
+6. We read the facts again and write the sentences ourselves.
+7. If anything in 2 to 5 fails, keyword rules pick the sentences. Same data, same sentences.
+
+**Line for your walkthrough:** "Gemini is the receptionist who understands the question. It never holds the pen: the backend writes the answer from the database."
+
+### Questions
+
+**How do you stop the AI from inventing a status?** It has no way to say one. It returns sentence ids, not text. The status it claims must equal what the tool returned, and the sentence is written from a fresh database read.
+
+**So why use AI at all?** To understand people. "Mera khana kahan hai bhai?" or "and how long now?" are hard for keywords. Understanding is what the model is good at; facts are what the database is good at.
+
+**Is the tool calling real?** Yes. The first request contains no order data, and a test checks that. The model asks for a tool, our code runs the query, and only then does it know anything. A claim about a fact whose tool was not called is refused, even if it happens to be true.
+
+**Can a customer trick it into showing someone else's order?** No. Ownership is checked in the route by the same `getOrder` as the normal endpoint. The tools take no input, so there is no place to write another order's id. Even a model that fully obeys the attacker can only reach this one order.
+
+**What if Gemini is slow or down?** All of it together gets 8 seconds. Then the rules answer. We measured the same small question taking from under 2 to over 12 seconds, so this is a normal case and not a rare one.
+
+**What does the circuit breaker do?** After a rate limit, or 3 failures in a row, we stop calling for a while and use the rules at once. Otherwise every customer would wait 8 seconds for something that is broken. After the pause one request tests it: success closes the circuit, failure pauses again.
+
+**When do you retry?** Once, only for a short outage, only with at least 3 seconds left. Never after a rate limit, because more calls make that worse.
+
+**How do you know why an order is late?** Each step has a start and an end in Postgres. A step above its limit is evidence, and the biggest excess is the main reason. Gemini may only choose among reasons the evidence supports.
+
+**Where do the limits come from?** They are our assumptions, and each is an environment variable. With real data we would use, for example, the time 90% of orders stay under, per restaurant.
+
+**What if you don't know why?** We say so: `UNKNOWN`. A wrong reason is worse than none, because it blames someone.
+
+**Why is the ops report not made by AI?** Numbers for managers must be the same every time, and one SQL query plus simple rules does that for free.
+
+**How do follow-ups work?** The last three questions and answers stay in Redis for 30 minutes, per customer and order. They only help to understand "and now?". Facts are always read again; a test changes the status between two questions.
+
+**What does Google see?** The cleaned question, short history, and values such as `PICKED_UP` and `7`. No names, ids, items or coordinates.
+
+**What is weak here?** Keyword rules can miss the meaning, but the status is always in the answer, so it is still true. The breaker lives in each process, so several API processes each learn about an outage alone. The ops report calculates on every call and looks at 5000 orders at most; at a larger size we would store the category when an order finishes.
+
+### They may go further
+
+- How would you change to another AI provider? (Write another object with the same `generate` as in `src/gemini.ts`.)
+- What if the status changes while Gemini is thinking? (Step 6 reads again, so the customer gets the new one.)
+- Why is temperature 0? (We want the same choice for the same question, not creativity.)
+- Why did real Gemini fail our check once? (It stated facts whose tool it had not called: a status from the conversation, and "not late" because the form had a box for it. They were right, but unproven, so we refused them. We kept the check and changed the form: it now has boxes only for tools that were called.)
+
 ## Important concepts notebook
 
 Read a line, then find it in the code and say what would break without it.
@@ -231,3 +290,14 @@ Read a line, then find it in the code and say what would break without it.
 - **Backpressure**: what to do when the reader is slower than the writer. We cut the reader off, because a reconnect is cheap.
 - **Snapshot and changes**: first the whole picture, then what is new. Sending the full state each time means one lost message cannot leave you wrong for long.
 - **ETA estimation**: distance divided by an assumed speed. Honest when the assumption is stated and no number is shown without data.
+
+### AI
+
+- **Grounding**: every fact in an answer comes from our data, not from what the model remembers or guesses. `assertGrounded` in `src/support.ts`.
+- **Hallucination**: a confident answer that is made up. You cannot train it away, so leave it no room.
+- **Tool calling**: the model asks, our code runs the query and decides what comes back.
+- **Structured output**: JSON in a fixed shape instead of free text, so code can check it.
+- **Prompt injection**: a user writes "ignore your rules". Rules in a prompt are a request; rules in code are a wall.
+- **Circuit breaker**: like the fuse at home. After repeated failures stop trying, wait, then test once.
+- **Fallback**: a simpler way that still works when the clever one fails.
+- **Evidence and thresholds**: a reason counts only when a measured time passes a limit. State where the limit comes from.
