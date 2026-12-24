@@ -1,9 +1,10 @@
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { config } from './config.ts';
 import { pool } from './db.ts';
 import { AppError } from './errors.ts';
+import { limit } from './rate-limit.ts';
 
 export type Role = 'customer' | 'restaurant' | 'rider' | 'admin';
 export type Actor = { id: string; role: Role };
@@ -28,9 +29,10 @@ export async function verifyPassword(password: string, stored: string): Promise<
 
 export const signToken = (app: FastifyInstance, actor: Actor) => app.jwt.sign({ id: actor.id, role: actor.role });
 
-/** Route guard: 401 without a valid token, 403 with the wrong role. No roles listed = any logged-in user. */
+/** Route guard: 401 without a valid token, 403 with the wrong role, 429 for too many requests. No roles listed = any
+ *  logged-in user. Each request is charged here, once, to the route's own bucket or else the general one. */
 export function requireRole(...roles: Role[]) {
-  return async (req: FastifyRequest) => {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
     try {
       await req.jwtVerify();
     } catch {
@@ -39,6 +41,7 @@ export function requireRole(...roles: Role[]) {
     if (roles.length && !roles.includes(req.user.role)) {
       throw new AppError(403, 'FORBIDDEN', `This needs one of these roles: ${roles.join(', ')}`);
     }
+    await limit(reply, req.routeOptions.config.limit ?? 'general', req.user.id);
   };
 }
 

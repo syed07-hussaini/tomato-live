@@ -17,10 +17,11 @@ function assertSelf(riderId: string, actor: Actor) {
 export const riderRoutes: FastifyPluginAsyncZod = async (app) => {
   app.post('/api/riders/:id/location', {
     onRequest: requireRole('rider'),
+    config: { limit: 'location' },
     schema: {
       tags: ['riders'], summary: 'Send the rider\'s position (every 5 seconds)', security: bearer, params, body: location,
       description: 'A rider who sends nothing for 60 seconds goes offline and gets no offers until the next ping.',
-      response: { 200: z.object({ online: z.literal(true) }), ...errors(400, 401, 403) },
+      response: { 200: z.object({ online: z.literal(true) }), ...errors(400, 401, 403, 429) },
     },
   }, async (req) => {
     assertSelf(req.params.id, req.user);
@@ -35,7 +36,7 @@ export const riderRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['riders'], summary: 'Is the rider online, and where?', security: bearer, params,
       response: {
         200: z.object({ online: z.boolean(), location: location.nullable(), last_seen_at: z.string().nullable() }),
-        ...errors(400, 401, 403),
+        ...errors(400, 401, 403, 429),
       },
     },
   }, async (req) => {
@@ -50,7 +51,7 @@ export const riderRoutes: FastifyPluginAsyncZod = async (app) => {
     schema: {
       tags: ['riders'], summary: 'Orders waiting for this rider\'s answer', security: bearer, params,
       response: {
-        200: z.object({ offers: z.array(z.object({ offer_id: z.uuid(), order_id: z.uuid() })) }), ...errors(400, 401, 403),
+        200: z.object({ offers: z.array(z.object({ offer_id: z.uuid(), order_id: z.uuid() })) }), ...errors(400, 401, 403, 429),
       },
     },
   }, async (req) => {
@@ -64,7 +65,7 @@ export const riderRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['riders'], summary: 'Take the order', security: bearer, params: offerParams,
       description: 'Works for 30 seconds after the offer was made; later it returns 409 OFFER_EXPIRED. '
         + 'Repeating a successful accept returns the same result.',
-      response: { 200: z.object({ offer_id: z.uuid(), order_id: z.uuid(), status: z.literal('ACCEPTED') }), ...errors(400, 401, 403, 404, 409) },
+      response: { 200: z.object({ offer_id: z.uuid(), order_id: z.uuid(), status: z.literal('ACCEPTED') }), ...errors(400, 401, 403, 404, 409, 429) },
     },
   }, async (req) => {
     assertSelf(req.params.id, req.user);
@@ -76,7 +77,7 @@ export const riderRoutes: FastifyPluginAsyncZod = async (app) => {
     schema: {
       tags: ['riders'], summary: 'Refuse the order', security: bearer, params: offerParams,
       description: 'The next rider is asked right away. This rider is not asked about the same order again for 60 seconds.',
-      response: { 200: z.object({ offer_id: z.uuid(), order_id: z.uuid(), status: z.literal('REJECTED') }), ...errors(400, 401, 403, 404, 409) },
+      response: { 200: z.object({ offer_id: z.uuid(), order_id: z.uuid(), status: z.literal('REJECTED') }), ...errors(400, 401, 403, 404, 409, 429) },
     },
   }, async (req) => {
     assertSelf(req.params.id, req.user);

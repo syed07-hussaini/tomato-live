@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { hashPassword, signToken, verifyPassword, type Role } from '../auth.ts';
 import { pool, withTransaction } from '../db.ts';
 import { AppError } from '../errors.ts';
+import { limitLogin } from '../rate-limit.ts';
 import { errors, location, text } from '../schemas.ts';
 
 const DEFAULT_CAPACITY = 2;
@@ -44,14 +45,17 @@ export const authRoutes: FastifyPluginAsyncZod = async (app) => {
     schema: {
       tags: ['auth'], summary: 'Get a token',
       body: z.object({ email, password: z.string().max(128) }),
-      response: { 200: session, ...errors(400, 401) },
+      response: { 200: session, ...errors(400, 401, 429) },
     },
-  }, async (req) => {
+  }, async (req, reply) => {
+    // Railway puts the visitor's address in X-Real-IP; req.ip would be Railway's own proxy.
+    const attempt = await limitLogin(reply, req.body.email, String(req.headers['x-real-ip'] ?? req.ip));
     const { rows } = await pool.query<{ id: string; role: Role; password_hash: string }>(
       'SELECT id, role, password_hash FROM users WHERE email = $1', [req.body.email]);
     const user = rows[0];
     const ok = await verifyPassword(req.body.password, user?.password_hash ?? dummyHash);
     if (!user || !ok) throw new AppError(401, 'INVALID_CREDENTIALS', 'Wrong email or password');
+    await attempt.giveBack();
     return { id: user.id, role: user.role, token: signToken(app, user) };
   });
 };

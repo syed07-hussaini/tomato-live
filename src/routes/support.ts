@@ -14,6 +14,7 @@ const category = z.enum(DELAY_CATEGORIES);
 export const supportRoutes: FastifyPluginAsyncZod<{ gemini: Gemini | null }> = async (app, { gemini }) => {
   app.post('/api/support/ask', {
     onRequest: requireRole('customer'),
+    config: { limit: 'support' },
     schema: {
       tags: ['support'], summary: 'Ask about your order: "where is my order?", "why is it late?"', security: bearer,
       description: 'Without `order_id` it answers about the order you asked about last, or your newest active one. '
@@ -29,7 +30,7 @@ export const supportRoutes: FastifyPluginAsyncZod<{ gemini: Gemini | null }> = a
           delay: z.object({ late: z.boolean(), category, minutes: z.number() }),
           source: z.enum(['ai', 'rules']), tools_used: z.array(z.enum(TOOL_NAMES)), fallback_reason: z.enum(FALLBACKS).nullable(),
         }),
-        ...errors(400, 401, 403, 404),
+        ...errors(400, 401, 403, 404, 429),
       },
     },
   }, async (req) => {
@@ -57,7 +58,7 @@ export const supportRoutes: FastifyPluginAsyncZod<{ gemini: Gemini | null }> = a
             delay_minutes: z.number(), rider_offline: z.boolean(), placed_at: z.string(),
           })).describe('Late or with an unreachable rider, and not delivered yet. Longest delay first, at most 50.'),
         }),
-        ...errors(400, 401, 403),
+        ...errors(400, 401, 403, 429),
       },
     },
   }, async (req) => delayReport(req.query.hours, req.user.role === 'admin' ? null : req.user.id));

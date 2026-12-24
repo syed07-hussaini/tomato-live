@@ -248,6 +248,55 @@ The code is `src/offers.ts` (the rules) and `src/dispatch-queue.ts` (what trigge
 - Why is temperature 0? (We want the same choice for the same question, not creativity.)
 - Why did real Gemini fail our check once? (It stated facts whose tool it had not called: a status from the conversation, and "not late" because the form had a box for it. They were right, but unproven, so we refused them. We kept the check and changed the form: it now has boxes only for tools that were called.)
 
+## Bonus: rate limiting
+
+| File | What to look at |
+|---|---|
+| `src/rate-limit.ts` | The limits, the Lua script `TAKE`, failing open, the login limit |
+| `src/auth.ts` | `requireRole` charges each request once, after login and role are checked |
+| `test/rate-limit.test.ts` | Simultaneous requests, two API instances, refill, a broken Redis |
+
+### The path of one request
+
+1. `requireRole` checks the token (401) and the role (403).
+2. It picks one bucket: the one named on the route, or `general`.
+3. A Lua script in Redis adds the tokens earned since last time, checks, and takes one. All in one step.
+4. No token: 429 with `Retry-After`, before the route touches the database.
+
+**Line for your walkthrough:** "I limit per user with a token bucket in Redis, so all API servers share one count, and a busy network cannot block innocent users."
+
+### Questions
+
+**Why a token bucket?** It allows a short burst, like a phone sending saved-up requests, but stops a constant flood. A simple "100 per minute" counter resets on the minute, so someone can send 100 at 0:59 and 100 more at 1:00.
+
+**Why Lua?** Read, decide and write must be one step. If the API did them separately, 50 requests could all read "1 token left" and all pass. Redis runs a script completely before anything else. We replaced it with separate steps on purpose, and nine tests failed.
+
+**Why not count in the API's memory?** Two API servers would each give the full limit.
+
+**Why not per IP address?** A whole office or mobile network can share one address. We know who the user is, so we count per user. Only failed logins use the address, because nobody is logged in yet.
+
+**How do you avoid charging a request twice?** There is only one place that charges, and it picks one bucket. A new route gets the general limit without anyone remembering it.
+
+**What happens if Redis is down?** Requests are allowed. A limiter protects the service, so it must not be the thing that stops it. We wait at most 250 ms, and log one line when it starts and one when it is over. The trade-off: during that time there is no protection.
+
+**Failed logins: why take a token before checking the password?** Checking takes time. If we counted afterwards, 100 guesses sent together would all pass before the first was counted. So each attempt takes a token first and a correct password gives it back.
+
+**Can someone lock me out by guessing my password?** Not from another address, because the count is per email and address together. The trade-off: an attacker with many addresses gets 10 guesses from each.
+
+**Does a retry with the same Idempotency-Key cost a token?** Yes, it is still work for us. But a refused request never reached the order code, so the same key works later and still makes one order.
+
+**Whose clock decides the refill?** Redis's own. API servers can disagree about the time.
+
+**Where do the numbers come from?** They are assumptions, and deliberately generous. A rider pings 12 times a minute and may send 120. Blocking a real customer is worse than letting a small burst through.
+
+**What is not protected?** Registration, guessing one password across many emails, and floods without a login. Those need a limit per address or protection at the edge of the network, before requests reach us.
+
+### They may go further
+
+- Why does the key expire? (After that time the bucket would be full again, and a missing bucket counts as full. Redis does not fill up with old users.)
+- What does one check cost? (One trip to Redis per request.)
+- What did this break while building it? (A support test asked 24 questions in a row and hit the limit of 20. It stopped halfway and left a rider with a wrong load, which made the dispatch tests fail. The limiter was right; the test was not safe to interrupt.)
+
 ## Important concepts notebook
 
 Read a line, then find it in the code and say what would break without it.
@@ -301,3 +350,13 @@ Read a line, then find it in the code and say what would break without it.
 - **Circuit breaker**: like the fuse at home. After repeated failures stop trying, wait, then test once.
 - **Fallback**: a simpler way that still works when the clever one fails.
 - **Evidence and thresholds**: a reason counts only when a measured time passes a limit. State where the limit comes from.
+
+### Protecting the service
+
+- **Rate limiting**: each user may send only so much, so one cannot slow down everyone else.
+- **Token bucket**: a bucket of tokens that refills steadily. Its size allows a burst; its refill rate is the long-term limit.
+- **429 and Retry-After**: "too many requests", and how many seconds to wait. A good client waits that long.
+- **Lua script in Redis**: several steps that run as one. Nothing can happen in between.
+- **Fail open or fail closed**: when a check is broken, allow everything or refuse everything. The limiter fails open; the login check fails closed.
+- **Shared state**: with several servers, a count must live in one place that all of them ask.
+- **Trusting a header**: anyone can write any header. Believe `X-Real-IP` only if your own proxy overwrites it.

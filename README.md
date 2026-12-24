@@ -4,7 +4,7 @@ Order dispatch and live tracking backend: Node + TypeScript, Fastify, Postgres, 
 
 Live: https://tomato-live-production-b4499c05.up.railway.app ([docs](https://tomato-live-production-b4499c05.up.railway.app/docs), [health](https://tomato-live-production-b4499c05.up.railway.app/health))
 
-Status: login, roles, orders, idempotency, payments, rider locations, dispatch, live tracking and AI support work.
+Status: login, roles, orders, idempotency, payments, rider locations, dispatch, live tracking, AI support and rate limits work.
 
 ## Run it locally
 
@@ -31,6 +31,7 @@ One Docker image runs as two processes.
 | `src/worker.ts` | Background process: finds riders for orders, expires offers, marks silent riders offline |
 | `src/app.ts` | Routes, validation, error format, OpenAPI docs |
 | `src/auth.ts` | Password hashing, tokens, `requireRole` |
+| `src/rate-limit.ts` | Token buckets in Redis: how many requests a user may send |
 | `src/order-state.ts` | The table of legal status moves |
 | `src/orders.ts` | Create, read and move orders |
 | `src/offers.ts` | Dispatch rules: offer, accept, reject, expire, and each rider's load |
@@ -157,3 +158,21 @@ Set `GEMINI_API_KEY` to turn Gemini on.
 | `UNKNOWN` | late in total, but no single step explains it | 45 min |
 
 **These limits are our engineering assumptions.** The problem statement gives none. Each can be changed with a `DELAY_...` variable; see `.env.example`.
+
+## Rate limits
+
+Each logged-in user has a token bucket per kind of request. A request takes one token, and an empty bucket gives `429 RATE_LIMITED` with a `Retry-After` header in seconds.
+
+| Bucket | Requests | At once | Refill |
+|---|---|---|---|
+| `support` | `POST /api/support/ask` | 20 | 20 per minute |
+| `orders` | `POST /api/orders` | 200 | 300 per minute |
+| `location` | `POST /api/riders/:id/location` | 60 | 120 per minute |
+| `general` | every other request with a login | 300 | 600 per minute |
+| `login` | failed logins, per email and IP address | 10 | 10 per 15 minutes |
+
+- A request is charged to exactly one bucket. Requests refused with 401 or 403 cost nothing.
+- Buckets live in Redis, so all API processes share them. If Redis fails or takes longer than 250 ms, requests are allowed.
+- No limit: the payment webhook, `/health`, `/docs`, `/api/eval/actors` and registration.
+- **The numbers are our assumptions.** Change them with the `RATE_...` variables in `.env.example`.
+- The visitor's address comes from `X-Real-IP`, which Railway sets. Behind another host, check that clients cannot send this header themselves.

@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import { signToken } from '../src/auth.ts';
 import { buildApp } from '../src/app.ts';
 import { pool } from '../src/db.ts';
@@ -9,6 +9,8 @@ import { acceptOffer, dispatchOrder } from '../src/offers.ts';
 import { redis } from '../src/redis.ts';
 import { savePings } from '../src/rider-locations.ts';
 import { startApp, type Person } from './helpers.ts';
+
+vi.hoisted(() => { process.env.RATE_SUPPORT_BURST = '100'; }); // limits have their own tests
 
 // A stand-in for Google that speaks the same HTTP. By default it is honest: it calls the tools and copies the results.
 type Reply = { status?: number; json?: unknown; waitMs?: number };
@@ -96,8 +98,12 @@ test('AI path: tools are really called, read real data, and the answer matches i
 test('every status gets a true answer, with and without Gemini', async () => {
   const words = { PLACED: /placed/, ACCEPTED: /accepted/, READY: /ready/, PICKED_UP: /picked up/, DELIVERED: /delivered/, CANCELLED: /cancelled/ };
   const o = await riding();
+  // One statement for order and rider load: other test files check all loads while this runs.
+  const force = (status: string) => pool.query(
+    `WITH moved AS (UPDATE orders SET status = $2, rider_id = CASE WHEN $2 IN ('PLACED', 'ACCEPTED') THEN NULL ELSE $3::uuid END WHERE id = $1)
+     UPDATE riders SET load = ($2 IN ('READY', 'PICKED_UP'))::int WHERE user_id = $3`, [o.id, status, o.rider.id]);
   for (const [status, word] of Object.entries(words)) {
-    await pool.query('UPDATE orders SET status = $2, rider_id = $3 WHERE id = $1', [o.id, status, ['PLACED', 'ACCEPTED'].includes(status) ? null : o.rider.id]);
+    await force(status);
     for (const works of [true, false]) {
       respond = works ? undefined : () => ({ status: 400 });
       for (const question of ['where is my order?', 'why is it late?']) {
@@ -111,8 +117,7 @@ test('every status gets a true answer, with and without Gemini', async () => {
       }
     }
   }
-  await pool.query(`UPDATE orders SET status = 'PICKED_UP' WHERE id = $1`, [o.id]);
-  await move(o.id, 'DELIVERED', o.rider);
+  await force('DELIVERED');
 });
 
 test('"why is it late?" gives the real reason with real minutes', async () => {

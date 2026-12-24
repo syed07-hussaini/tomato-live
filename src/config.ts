@@ -3,6 +3,8 @@ import { z } from 'zod';
 // Checked once at startup: a missing variable stops the process with a clear message
 // instead of failing later in the middle of a request.
 const minutes = (byDefault: number) => z.coerce.number().positive().max(1440).default(byDefault);
+const burst = (byDefault: number) => z.coerce.number().int().min(1).default(byDefault);
+const rate = (byDefault: number) => z.coerce.number().positive().default(byDefault);
 
 const schema = z.object({
   DATABASE_URL: z.string().min(1),
@@ -26,6 +28,17 @@ const schema = z.object({
   DELAY_PICKUP_MINUTES: minutes(10),
   DELAY_ROAD_MINUTES: minutes(10),
   DELAY_TOTAL_MINUTES: minutes(45),
+  // Rate limits: how many at once, and how many come back per minute. Our assumptions as well.
+  RATE_GENERAL_BURST: burst(300),
+  RATE_GENERAL_PER_MINUTE: rate(600),
+  RATE_ORDERS_BURST: burst(200),
+  RATE_ORDERS_PER_MINUTE: rate(300),
+  RATE_LOCATION_BURST: burst(60),
+  RATE_LOCATION_PER_MINUTE: rate(120),
+  RATE_SUPPORT_BURST: burst(20),
+  RATE_SUPPORT_PER_MINUTE: rate(20),
+  RATE_LOGIN_BURST: burst(10),
+  RATE_LOGIN_PER_MINUTE: rate(10 / 15), // 10 failures in 15 minutes
   // Test hooks hand out tokens to anyone who asks, so they stay off unless switched on.
   EVAL_HOOKS: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
   // Optional: creates the first admin at startup. Nobody can register as admin.
