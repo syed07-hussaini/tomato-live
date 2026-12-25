@@ -368,7 +368,7 @@ The code is `src/offers.ts` (the rules) and `src/dispatch-queue.ts` (what trigge
 
 ### Questions
 
-**What does surge-aware mean here?** Not higher prices. When more orders wait than riders have free slots, the order of service starts to matter. Before, the oldest order within 5 km won, even if the rider stood next to another restaurant with a waiting order.
+**What does surge-aware mean here?** Not higher prices. When more orders wait than riders have free slots, the order of service starts to matter. Before, waiting orders were tried oldest first, four at a time, even if the rider stood next to another restaurant with a waiting order.
 
 **Does it break "nearest rider first"?** No. An order may only compete for a rider who is already its own first choice. Surge answers "which order goes first", dispatch answers "which rider".
 
