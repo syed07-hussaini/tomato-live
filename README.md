@@ -4,7 +4,7 @@ Order dispatch and live tracking backend: Node + TypeScript, Fastify, Postgres, 
 
 Live: https://tomato-live-production-b4499c05.up.railway.app ([docs](https://tomato-live-production-b4499c05.up.railway.app/docs), [health](https://tomato-live-production-b4499c05.up.railway.app/health))
 
-Status: login, roles, orders, idempotency, payments, rider locations, dispatch, live tracking, AI support and rate limits work.
+Status: every mandatory part works on the live link: login and roles, orders, idempotency, payments, rider locations, dispatch, live tracking and AI support. So do the three bonus features: [batching](#batching), [surge-aware assignment](#surge) and [rate limits](#rate-limits).
 
 ## Run it locally
 
