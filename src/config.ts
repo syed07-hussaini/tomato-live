@@ -33,6 +33,10 @@ const schema = z.object({
   BATCH_MAX_EXTRA_PICKUP_SECONDS: z.coerce.number().min(0).max(600).default(0),
   BATCH_MAX_DELAY_MINUTES: z.coerce.number().positive().max(60).default(3),
   BATCH_MAX_RESTAURANT_METERS: z.coerce.number().min(0).max(5000).default(500),
+  // When orders wait for more slots than are free: which one goes first. Off = the order dispatch always had.
+  // The weight says how many seconds of travel one second of waiting is worth. It must not be 0: nobody may wait forever.
+  SURGE: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
+  SURGE_WAIT_WEIGHT: z.coerce.number().min(0.1).max(100).default(1),
   // Rate limits: how many at once, and how many come back per minute. Our assumptions as well.
   RATE_GENERAL_BURST: burst(300),
   RATE_GENERAL_PER_MINUTE: rate(600),

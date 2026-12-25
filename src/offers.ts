@@ -14,7 +14,7 @@ import type { Location } from './schemas.ts';
 // that waited for a lock could use it to slip past a deadline.
 
 export const OFFER_SECONDS = 30;
-const REJECT_COOLDOWN_SECONDS = 60;
+export const REJECT_COOLDOWN_SECONDS = 60;
 
 type OfferStatus = 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'EXPIRED' | 'CANCELLED';
 
@@ -51,9 +51,9 @@ export async function dispatchOrder(orderId: string): Promise<{ offerId: string;
 export type Candidate = { rider_id: string; asked: number; load: number; capacity: number; meters: number };
 
 /** Online riders in range with a free slot, in the order they should be asked. */
-export async function candidatesFor(orderId: string, restaurant: Location): Promise<Candidate[]> {
+export async function candidatesFor(orderId: string, restaurant: Location, db: PoolClient | typeof pool = pool): Promise<Candidate[]> {
   const nearby = await nearestRiders(restaurant, config.DISPATCH_RADIUS_METERS);
-  const { rows } = await pool.query<Omit<Candidate, 'meters'> & { position: number }>(
+  const { rows } = await db.query<Omit<Candidate, 'meters'> & { position: number }>(
     `SELECT r.user_id AS rider_id, r.load, r.capacity, count(past.id)::int AS asked, near.position::int AS position
        FROM unnest($1::uuid[]) WITH ORDINALITY AS near(id, position)
        JOIN riders r ON r.user_id = near.id

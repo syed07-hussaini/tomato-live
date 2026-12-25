@@ -7,6 +7,7 @@ import type { Gemini } from '../gemini.ts';
 import { STATUSES } from '../order-state.ts';
 import { getOrder } from '../orders.ts';
 import { bearer, errors, text } from '../schemas.ts';
+import { surgeReport } from '../surge.ts';
 import { answerQuestion, defaultOrder, FALLBACKS, orderIdIn, TOOL_NAMES } from '../support.ts';
 
 const category = z.enum(DELAY_CATEGORIES);
@@ -40,6 +41,25 @@ export const supportRoutes: FastifyPluginAsyncZod<{ gemini: Gemini | null }> = a
     await getOrder(orderId, req.user); // 403 or 404 here, before Gemini hears anything
     return answerQuestion(gemini, req.user.id, orderId, question);
   });
+
+  app.get('/api/ops/surge', {
+    onRequest: requireRole('admin'),
+    schema: {
+      tags: ['support'], summary: 'Where more orders wait than riders have free slots', security: bearer,
+      description: 'One row per restaurant with waiting orders, longest wait first, at most 50. An area is everything within the dispatch '
+        + 'radius of the restaurant. Free slots do not include slots reserved by open offers.',
+      response: {
+        200: z.object({
+          waiting_orders: z.number().describe('READY, without a rider and without an open offer'),
+          areas: z.array(z.object({
+            restaurant_id: z.uuid(), waiting_here: z.number(), longest_wait_seconds: z.number(),
+            waiting_in_area: z.number(), free_slots_in_area: z.number(), shortage: z.boolean(),
+          })),
+        }),
+        ...errors(401, 403, 429),
+      },
+    },
+  }, async () => surgeReport());
 
   app.get('/api/ops/delays', {
     onRequest: requireRole('admin', 'restaurant'),

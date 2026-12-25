@@ -4,6 +4,8 @@
 // TRACK_URL sends the live streams to a second API process.
 // BATCHES=true builds a city where orders often fit together: few restaurants, customers of one restaurant living in the
 // same direction, riders who go to the restaurant, wait there, and take two orders at once when they are offered.
+// RUSH=true plays a dinner rush: riders carry one order, there are fewer of them than needed, and every way takes as long
+// as it is far, 40 times faster than in real life. The worker needs SURGE_WAIT_WEIGHT=40 then, because waiting is faster too.
 import { randomUUID } from 'node:crypto';
 import { sign } from '../src/webhook-signature.ts';
 import { trackOrder } from './track.ts';
@@ -11,9 +13,11 @@ import { trackOrder } from './track.ts';
 const [url = 'http://localhost:4000', orderCount = '300', riderCount = '100', seconds = '120'] = process.argv.slice(2);
 const secret = process.env.PAYMENT_WEBHOOK_SECRET;
 if (!secret) throw new Error('Set PAYMENT_WEBHOOK_SECRET in .env');
-const GRACE_MS = 100_000; // after the last order is placed
+const GRACE_MS = process.env.RUSH === 'true' ? 240_000 : 100_000; // after the last order is placed
 const near = { lat: 12.9716, lng: 77.5946 };
 const batches = process.env.BATCHES === 'true';
+const rush = process.env.RUSH === 'true';
+const SPEEDUP = 40;
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const between = (a: number, b: number) => a + Math.random() * (b - a);
 
@@ -41,7 +45,7 @@ async function call(method: string, path: string, who?: Person, body?: unknown, 
 }
 
 const made = await call('POST', '/api/eval/actors', undefined,
-  { riders: Number(riderCount), restaurants: 20, customers: 50, near, rider_capacity: 2 });
+  { riders: Number(riderCount), restaurants: 20, customers: 50, near, rider_capacity: rush ? 1 : 2 });
 if (made.status !== 200) throw new Error(`Could not create actors: ${made.status}`);
 const { riders, restaurants, customers } = made.body as { riders: (Person & { capacity: number })[]; restaurants: Person[]; customers: Person[] };
 
@@ -50,12 +54,17 @@ const shift = (from: Place, meters: number, angle: number): Place => ({
   lat: from.lat + (meters * Math.cos(angle)) / 111_195,
   lng: from.lng + (meters * Math.sin(angle)) / 111_195 / Math.cos((from.lat * Math.PI) / 180),
 });
+const apart = (a: Place, b: Place) =>
+  Math.hypot(a.lat - b.lat, (a.lng - b.lng) * Math.cos((a.lat * Math.PI) / 180)) * 111_195;
+const ride = (a: Place, b: Place) => sleep((apart(a, b) * 1.3 * 3.6 * 1000) / 20 / SPEEDUP); // 20 km/h, as in src/eta.ts
+/** The same scattered places in every run, so that two runs can be compared. */
+const scattered = (i: number, radius: number) => shift(near, radius * Math.sqrt((i * 0.618034 + 0.1) % 1), i * 2.399963);
 /** Restaurants whose place we know, each with the direction its customers live in. */
 const shops = new Map<string, { at: Place; angle: number }>();
-if (batches) {
+if (batches || rush) {
   restaurants.length = 0;
-  for (let i = 0; i < 6; i++) {
-    const location = shift(near, 900, (i / 6) * 2 * Math.PI);
+  for (let i = 0; i < (rush ? 14 : 6); i++) {
+    const location = rush ? scattered(i, 3500) : shift(near, 900, (i / 6) * 2 * Math.PI);
     const { body } = await call('POST', '/api/auth/register', undefined,
       { email: `sim-${randomUUID()}@example.com`, password: randomUUID(), name: 'Sim restaurant', role: 'restaurant', location });
     restaurants.push(body);
@@ -63,6 +72,7 @@ if (batches) {
   }
 }
 const trips = new Map<string, { from: Place; to: Place }>(); // order -> its way, when known
+const rushed = { way: [] as number[], door: [] as number[] };
 const batch = { pairs_taken: 0, joins_taken: 0, not_available: 0, left_behind: 0 };
 
 const acceptedBy = new Map<string, Set<string>>(); // order -> every rider told "yes, it is yours"
@@ -85,7 +95,8 @@ async function customer(i: number) {
   const who = customers[i % customers.length]!;
   const shop = restaurants[i % restaurants.length]!;
   const known = shops.get(shop.id);
-  const drop = known && shift(known.at, between(600, 1200), known.angle + between(-0.1, 0.1));
+  const drop = known && (rush ? shift(known.at, 500 + ((i * 0.414214) % 1) * 2000, i * 1.7)
+    : shift(known.at, between(600, 1200), known.angle + between(-0.1, 0.1)));
   const order = await call('POST', '/api/orders', who, { restaurant_id: shop.id, items: [{ name: 'Biryani', price: 250 }], ...(drop && { drop }) },
     { 'idempotency-key': randomUUID() });
   if (order.status !== 201) return note(`order not created: ${order.status} ${order.code}`);
@@ -122,8 +133,8 @@ async function customer(i: number) {
   }
 }
 
-async function rider(me: Person & { capacity: number }) {
-  const at = { lat: near.lat + between(-0.012, 0.012), lng: near.lng + between(-0.012, 0.012) };
+async function rider(me: Person & { capacity: number }, index: number) {
+  const at = rush ? scattered(index + 5, 3000) : { lat: near.lat + between(-0.012, 0.012), lng: near.lng + between(-0.012, 0.012) };
   const seen = new Set<string>();
   let holding = 0; // lowered when delivery is SENT, so it never overstates what the server allowed
   const answer = (offerId: string, what: string) => call('POST', `/api/riders/${me.id}/offers/${offerId}/${what}`, me);
@@ -165,14 +176,20 @@ async function rider(me: Person & { capacity: number }) {
     acceptedBy.get(offer.order_id)!.add(me.id);
     if (++holding > me.capacity) overCapacity++;
     const trip = trips.get(offer.order_id);
+    if (rush && trip) {
+      rushed.way.push(apart(at, trip.from));
+      await ride(at, trip.from);
+    }
     if (trip) Object.assign(at, shift(trip.from, between(0, 20), between(0, 6)));
-    await sleep(trip ? between(5000, 14_000) : between(3000, 8000));
+    await sleep(rush ? 120_000 / SPEEDUP : trip ? between(5000, 14_000) : between(3000, 8000));
     const picked = await call('POST', `/api/orders/${offer.order_id}/status`, me, { status: 'PICKED_UP' });
     if (picked.status !== 200) note(`PICKED_UP refused: ${picked.status} ${picked.code}`);
+    if (rush && trip) await ride(trip.from, trip.to);
     if (trip) Object.assign(at, trip.to);
-    await sleep(between(10_000, 25_000));
+    await sleep(rush ? 120_000 / SPEEDUP : between(10_000, 25_000));
     holding--;
     const dropped = await call('POST', `/api/orders/${offer.order_id}/status`, me, { status: 'DELIVERED' });
+    if (rush) rushed.door.push(performance.now() - readyAt.get(offer.order_id)!);
     if (dropped.status === 200) delivered.add(offer.order_id); else note(`DELIVERED refused: ${dropped.status} ${dropped.code}`);
   }
 
@@ -229,7 +246,10 @@ const doubles = [...acceptedBy.values()].filter((r) => r.size > 1).length;
 console.log(JSON.stringify({
   orders_ready: readyAt.size, orders_assigned: acceptedBy.size, orders_delivered: delivered.size,
   double_assignments: doubles, over_capacity: overCapacity, late_accepts_allowed: lateAccepted,
-  answers, ...(batches && { batch }), seconds: Math.round(took),
+  answers, ...(batches && { batch }),
+  ...(rush && { rush: { way_to_restaurant_m: Math.round(rushed.way.reduce((a, b) => a + b, 0) / rushed.way.length),
+    ready_to_door_s: { avg: Math.round(rushed.door.reduce((a, b) => a + b, 0) / rushed.door.length / 1000),
+      p95: Math.round(at(rushed.door, 0.95) / 1000), max: Math.round(at(rushed.door, 0.9999) / 1000) } } }), seconds: Math.round(took),
   ready_to_offer_seen_ms: { p50: at(waits, 0.5), p95: at(waits, 0.95), max: at(waits, 0.9999) },
   requests: latencies.length, request_ms: { p50: at(latencies, 0.5), p99: at(latencies, 0.99) },
   live_streams: { finished: streamsFinished, reconnects, pings_seen: pingDelays.length,

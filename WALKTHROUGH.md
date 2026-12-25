@@ -348,6 +348,61 @@ The code is `src/offers.ts` (the rules) and `src/dispatch-queue.ts` (what trigge
 - What did your tests miss at first? (Three broken protections went unnoticed. One was the exact load check. We added tests until every deliberate breakage was caught.)
 - Is it a real optimiser? (No. It looks at one order at a time. A larger service would collect orders for some seconds and solve them together.)
 
+## Bonus: surge-aware assignment
+
+| File | What to look at |
+|---|---|
+| `src/surge.ts` | `areaAround` (is there a shortage), `score` (who goes first), `firstInLine` (never fails, never slow) |
+| `src/dispatch-queue.ts` | `dispatch`: the suggestion first, then always the normal dispatch of the order in hand |
+| `src/db.ts` | `readPool`: connections that cannot write |
+| `test/surge.test.ts` | Shortage, starvation, areas, failures, races |
+
+### The path of one order in a rush
+
+1. The worker wants to dispatch order A. The surge check finds the rider that A would get.
+2. Around that rider it counts waiting orders and free slots. Enough slots: A is dispatched, as always.
+3. Too few: every waiting order gets a score, seconds to the restaurant minus seconds waited. The lowest score goes first.
+4. That order goes through normal dispatch, with all its locks and checks. Then A does too.
+
+**Line for your walkthrough:** "In a rush, riders are the scarce thing. So I stop wasting their travel time, and waiting time makes sure that nobody is forgotten. Surge only suggests; dispatch decides."
+
+### Questions
+
+**What does surge-aware mean here?** Not higher prices. When more orders wait than riders have free slots, the order of service starts to matter. Before, the oldest order within 5 km won, even if the rider stood next to another restaurant with a waiting order.
+
+**Does it break "nearest rider first"?** No. An order may only compete for a rider who is already its own first choice. Surge answers "which order goes first", dispatch answers "which rider".
+
+**How do you know there is a shortage?** Capacity minus load, added up for online riders in the area. Load already includes open offers, so a reserved slot is never counted as free.
+
+**Can an order wait forever?** No. Travel time is limited by the 5 km radius, about 20 minutes, but waiting time keeps growing. After 20 minutes more than a new order, the old one always wins. A test sends new close orders all the time and checks that the far one gets its turn on schedule. The weight cannot be set to 0, because that would remove this promise.
+
+**Does somebody lose?** Yes. A far order can wait longer than before. The average gets better because the riders deliver more, and the waiting time limits how unfair it can get.
+
+**What if the check fails or hangs?** After an error or one second, the order is dispatched normally. We tested a lost database, a lost Redis and a query that never answers.
+
+**What stops a bug in surge from assigning an order?** Its database connections are read-only, so Postgres refuses every write. It can only return the id of an order, and dispatch checks everything again under lock.
+
+**Two workers pick the same order. What happens?** One gets the lock and makes the offer. The other sees the offer and moves on to its own order.
+
+**Why at least 30 seconds better?** For two orders from the same restaurant, a tiny difference would change the order for no benefit.
+
+**How much does it help?** We played the same rush twice, with 120 orders, 20 riders who carry one order each, and time running 40 times faster:
+
+| | Surge off | Surge on |
+|---|---|---|
+| Average way to the restaurant | 2.5 km | 1.5 km |
+| READY to the door, average (in real time) | 55 min | 42 min |
+| READY to the door, slowest order | 108 min | 111 min |
+
+That is one run each, so treat it as a sign, not a law. A model of 100 random cities pointed the same way, and showed that riders who carry two orders gain much less (1 to 3 minutes).
+
+### They may go further
+
+- What did the tests find? (The first version looked at the 1,000 oldest waiting orders of the whole country. With enough old orders elsewhere, new ones were never compared and surge silently did nothing. Now it looks only around the order.)
+- Why a second connection pool? (Read-only without extra commands for each check, and a slow surge query cannot use up the connections dispatch needs.)
+- Is it the best possible assignment? (No. It decides one slot at a time. A larger system would collect orders and riders for some seconds and solve them together.)
+- Why not a wider radius or higher pay in a rush? (A wider radius makes trips longer when riders are already short. Prices are a business decision.)
+
 ## Important concepts notebook
 
 Read a line, then find it in the code and say what would break without it.
@@ -374,7 +429,18 @@ Read a line, then find it in the code and say what would break without it.
 - **Defence in depth**: the code prevents the mistake, and a database rule catches it if the code is wrong.
 - **Feature flag**: a switch for new behaviour. It must be safe to turn off while work is half done.
 - **Rolling deploy**: old and new versions run side by side for a moment, so both must understand the same data.
+- **Advisory**: a part that gives advice and cannot act. If it is wrong or down, the real rules still hold.
+- **Least privilege**: give each part only the rights it needs. Surge may read, so its connections cannot write.
+- **Failure injection**: break something on purpose in a test, such as the database or Redis, and see what the code does.
 - **Mutation check**: break a protection on purpose and see that a test fails. If none does, the test is missing.
+
+### Matching and queues
+
+- **Supply and demand**: free rider slots against waiting orders. When demand is higher, the order of service matters.
+- **Greedy**: take the best choice right now, without planning ahead. Simple and fast, not perfect.
+- **Starvation**: someone waits forever because others always go first.
+- **Aging**: the longer you wait, the more important you get. This is the cure for starvation. `score` in `src/surge.ts`.
+- **Throughput and fairness**: serving more people in total, or serving them in turn. The weight decides how much of each.
 
 ### Security
 

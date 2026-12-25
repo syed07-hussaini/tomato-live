@@ -23,7 +23,7 @@ Checks: `npm run typecheck` and `npm test` (tests use the real Postgres and Redi
 
 ## Layout
 
-One Docker image runs as two processes.
+One Docker image runs as two processes. [ARCHITECTURE.md](ARCHITECTURE.md) shows how they work together.
 
 | File | Job |
 |---|---|
@@ -36,6 +36,7 @@ One Docker image runs as two processes.
 | `src/orders.ts` | Create, read and move orders |
 | `src/offers.ts` | Dispatch rules: offer, accept, reject, expire, and each rider's load |
 | `src/batches.ts` | Two orders for one rider on one route: which fit, and making, taking and closing a batch |
+| `src/surge.ts` | In a rush: which waiting order goes first. Suggests only, never writes |
 | `src/dispatch-queue.ts` | Queue, worker and recovery sweep around those rules |
 | `src/rider-locations.ts` | Rider positions in Redis: save and announce, nearest, offline sweep |
 | `src/tracking.ts` | Follows orders for everyone connected to this process |
@@ -111,6 +112,21 @@ When two orders fit on one route, one rider gets an offer for both. Each is stil
 - Known limit: with 3 minutes, two different restaurants never fit, because the extra counter and the first handover already take 4. The limits are our assumptions; see `.env.example`.
 
 `BATCHES=true npm run simulate` plays a city where orders often fit together.
+
+## Surge
+
+A shortage is when more orders wait around a rider than there are free slots in the area. Slots reserved by open offers are not free. Then the worker chooses which order goes first:
+
+**score = seconds to the restaurant − seconds the order has waited.** The lowest goes first.
+
+- Close restaurants win at first, so riders waste less time travelling. Waiting time makes sure nobody waits forever: an order that has waited longer than the longest possible trip (about 20 minutes) goes before every new one.
+- **It never chooses the rider.** An order competes only for the rider that normal dispatch would give it, and normal dispatch makes the offer.
+- Another order goes first only if it is at least 30 seconds better. Without a shortage nothing changes.
+- If the check fails or takes longer than a second, dispatch continues without it. `SURGE=false` on the worker switches it off.
+- `GET /api/ops/surge` (admins only) shows waiting orders and free slots per restaurant area. It contains nothing about customers or riders.
+- `SURGE_WAIT_WEIGHT` (1) is our assumption: how many seconds of travel one second of waiting is worth.
+
+`RUSH=true npm run simulate` plays a dinner rush. Start the worker with `SURGE_WAIT_WEIGHT=40` for it, because the simulation runs 40 times faster than real life.
 
 ## Live tracking
 
