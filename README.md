@@ -4,7 +4,41 @@ Order dispatch and live tracking backend: Node + TypeScript, Fastify, Postgres, 
 
 Live: https://tomato-live-production-b4499c05.up.railway.app ([docs](https://tomato-live-production-b4499c05.up.railway.app/docs), [health](https://tomato-live-production-b4499c05.up.railway.app/health))
 
-Status: every mandatory part works on the live link: login and roles, orders, idempotency, payments, rider locations, dispatch, live tracking and AI support. So do the three bonus features: [batching](#batching), [surge-aware assignment](#surge) and [rate limits](#rate-limits).
+**Every mandatory part and all three bonus features work on the live link.**
+
+## Feature status
+
+| Requirement | Status |
+|---|---|
+| M1 Login, roles, validation, one error format | Works |
+| M2 Order state machine, idempotent orders | Works |
+| M3 Rider locations, offline after 60 seconds | Works |
+| M4 Dispatch with 30 second offers | Works |
+| M5 Live tracking (SSE) with ETA | Works |
+| M6 Signed payment webhook | Works |
+| M7 AI support and delay reasons | Works; keyword rules answer when Gemini fails |
+| G1 Tests for dispatch races | Done, in `test/` |
+| G2 Simulator | Done, `npm run simulate` |
+| Bonus: [batching](#batching), [surge-aware assignment](#surge), [rate limits](#rate-limits) | Work |
+
+Not built: a frontend, restaurant menus, and sending refunds. "Known limit" notes below say what each part does not do.
+
+## Test logins
+
+For the live link. These passwords are public on purpose.
+
+| Role | Email | Password |
+|---|---|---|
+| Customer | `customer@tomato.example.com` | `TomatoTest2026` |
+| Restaurant | `restaurant@tomato.example.com` | `TomatoTest2026` |
+| Rider | `rider@tomato.example.com` | `TomatoTest2026` |
+
+1. In the [docs](https://tomato-live-production-b4499c05.up.railway.app/docs), run `POST /api/auth/login`.
+2. Copy `token` from the answer, click **Authorize** and paste it.
+
+`POST /api/eval/actors` creates as many fresh riders, restaurants and customers as you want, each with a token. Nobody can register as admin: an admin is created at start from `ADMIN_EMAIL` and `ADMIN_PASSWORD`, and its login is not published.
+
+`npm run test-logins -- [url]` creates the same three accounts on another server.
 
 ## Run it locally
 
@@ -211,3 +245,20 @@ Each logged-in user has a token bucket per kind of request. A request takes one 
 - No limit: the payment webhook, `/health`, `/docs`, `/api/eval/actors` and registration.
 - **The numbers are our assumptions.** Change them with the `RATE_...` variables in `.env.example`.
 - The visitor's address comes from `X-Real-IP`, which Railway sets. Behind another host, check that clients cannot send this header themselves.
+
+## AI usage log
+
+I built this with Claude Code (Claude Opus 5.6), 23 to 26 December 2026. **Claude wrote most of the code, tests and documents.** I chose the direction, reviewed the designs and approved each part before it was built or deployed.
+
+| Part | What AI did | What I decided |
+|---|---|---|
+| Setup | Proposed the stack and the first skeleton | Node; one repository, one image, two processes on Railway |
+| Login, orders, payments, locations | Wrote code and tests | Approved the approach |
+| Dispatch | Proposed the design, wrote code, race tests and the simulator | Asked for changes to the design before approving it; no deployment until tests and simulation passed |
+| Live tracking | Proposed SSE and Redis Pub/Sub, wrote code and tests | Approved the design; no made-up tracking data |
+| AI support | Proposed tools and approved sentences, wrote code and tests | Asked for changes twice: ownership checked in our code, as little personal data as possible to Google |
+| Rate limits, batching, surge | Proposed designs, wrote code and tests | Set the conditions: each can be switched off, and normal dispatch keeps the final say |
+| Checking | Ran the tests, simulations and live checks | No release unless the tests and simulations pass |
+| Documents | Wrote README, ARCHITECTURE and WALKTHROUGH | Asked for the concept notes I learn from |
+
+Inside the product, Gemini chooses which approved sentences answer a support question. It writes no text itself; see [AI support](#ai-support).
