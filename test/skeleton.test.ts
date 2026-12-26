@@ -26,13 +26,6 @@ test('health reports Postgres and Redis as up', async () => {
   expect(res.json()).toMatchObject({ postgres: 'up', redis: 'up' });
 });
 
-test('the bare link leads to the docs, and is not listed as an API endpoint', async () => {
-  const res = await app.inject('/');
-  expect([res.statusCode, res.headers.location]).toEqual([302, '/docs']);
-  expect((await app.inject('/docs')).statusCode).toBe(200);
-  expect(Object.keys((await app.inject('/docs/json')).json().paths)).not.toContain('/');
-});
-
 test('every kind of error uses the same body', async () => {
   const cases = [
     [await app.inject('/nope'), 404, 'NOT_FOUND'],

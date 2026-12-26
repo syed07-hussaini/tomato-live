@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tomato Live API</title>
+<meta name="description" content="Order dispatch and live tracking API for food delivery.">
+<meta name="theme-color" content="#121011">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 31C9 24 4 19.500 4 14a12 12 0 0 1 24 0c0 5.500-5 10-12 17Z' fill='%23e8472f'/%3E%3Cpath d='M16 10c-1-3-3.500-4-6-3.500 1 2.500 3 4 6 3.500 3 .5 5-1 6-3.500C19.500 6 17 7 16 10Z' fill='%23a9c48a'/%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #121011; --panel: #1a1718; --line: #2e292a; --line-strong: #453d3e;
+  --text: #f4efec; --soft: #b5aca9; --tomato: #ff6a4d; --tomato-fill: #d23b24; --tomato-hover: #b9301d;
+  --up: #8fcf9b; --down: #ff8f7a; --wait: #d8b56a;
+  --sans: "Segoe UI Variable Display", "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Roboto, sans-serif;
+  --mono: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 400 1rem/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
+.wrap { width: min(100% - 2.5rem, 68rem); margin-inline: auto; }
+a { color: inherit; text-underline-offset: .25em; }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--tomato); outline-offset: 3px; border-radius: 6px; }
+h1, h2, h3 { font-weight: 600; text-wrap: balance; }
+h2 { font-size: 1.375rem; line-height: 1.3; letter-spacing: -.01em; }
+
+header { border-bottom: 1px solid var(--line); }
+header .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem; padding-block: 1rem; }
+.brand { display: flex; align-items: center; gap: .625rem; font-size: 1.0625rem; font-weight: 600; }
+.brand svg { width: 1.625rem; height: 1.625rem; }
+.version { color: var(--soft); font: .8125rem var(--mono); }
+nav { display: flex; gap: 1.5rem; margin-left: auto; font-size: .9375rem; }
+nav a { color: var(--soft); text-decoration: none; padding-block: .375rem; }
+nav a:hover { color: var(--text); text-decoration: underline; }
+
+.hero { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 4rem; align-items: center; padding-block: 6rem; }
+h1 { font-size: clamp(2.25rem, 1.4rem + 2.8vw, 3.375rem); line-height: 1.06; letter-spacing: -.03em; }
+.lead { margin-top: 1.5rem; max-width: 34rem; color: var(--soft); font-size: 1.125rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 2.25rem; }
+.button { display: inline-flex; align-items: center; min-height: 3rem; padding: .625rem 1.375rem; border: 1px solid var(--line-strong); border-radius: 8px; font-weight: 600; text-decoration: none; }
+.button:hover { border-color: var(--soft); }
+.button.main { background: var(--tomato-fill); border-color: var(--tomato-fill); color: #fff; }
+.button.main:hover { background: var(--tomato-hover); border-color: var(--tomato-hover); }
+
+.status { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.status > * { padding-inline: 1.5rem; }
+.status h2 { padding-block: 1.25rem .125rem; font-size: 1.0625rem; }
+#summary { padding-bottom: 1.125rem; color: var(--soft); font-size: .9375rem; }
+.parts { list-style: none; padding: 0; }
+.parts li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .875rem 1.5rem; border-top: 1px solid var(--line); }
+.parts b { display: block; font-weight: 600; line-height: 1.4; }
+.parts small { display: block; color: var(--soft); font-size: .8125rem; line-height: 1.4; }
+.state { display: flex; align-items: center; gap: .5rem; color: var(--wait); font-size: .9375rem; white-space: nowrap; }
+.state::before { content: ""; width: .5rem; height: .5rem; border: 2px solid currentColor; border-radius: 50%; }
+.state[data-state="up"] { color: var(--up); }
+.state[data-state="up"]::before { background: currentColor; }
+.state[data-state="down"] { color: var(--down); }
+.state[data-state="down"]::before { border-radius: 1px; background: currentColor; }
+.checked { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; padding-block: .875rem; border-top: 1px solid var(--line); color: var(--soft); font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.checked button { min-height: 2rem; padding: .25rem .75rem; background: none; border: 1px solid var(--line-strong); border-radius: 6px; color: var(--text); font: inherit; cursor: pointer; }
+.checked button:hover { border-color: var(--soft); }
+
+section { padding-block: 4rem; border-top: 1px solid var(--line); }
+.note { margin-top: .375rem; max-width: 40rem; color: var(--soft); }
+.flow { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin-top: 2.25rem; padding: 0; list-style: none; }
+.flow li { position: relative; padding: 1.5rem 1rem 0 0; }
+.flow li::before { content: ""; position: absolute; top: 0; left: 0; width: .75rem; height: .75rem; border-radius: 50%; background: var(--bg); border: 2px solid var(--tomato); z-index: 1; }
+.flow li:not(:last-child)::after { content: ""; position: absolute; top: .3125rem; left: .75rem; right: 0; height: 2px; background: var(--line-strong); }
+.flow li:last-child::before { background: var(--tomato); }
+.flow code { font: 600 .875rem var(--mono); }
+.flow p { margin-top: .25rem; color: var(--soft); font-size: .9375rem; line-height: 1.45; }
+
+.facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.25rem 2.5rem; margin-top: 2.25rem; }
+.facts h3 { font-size: 1.0625rem; line-height: 1.4; }
+.facts p { margin-top: .375rem; color: var(--soft); font-size: .9375rem; }
+
+footer { border-top: 1px solid var(--line); color: var(--soft); font-size: .9375rem; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; justify-content: space-between; padding-block: 1.75rem; }
+
+@media (max-width: 56rem) {
+  .hero { grid-template-columns: minmax(0, 1fr); gap: 3rem; padding-block: 3.5rem; }
+  .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 40rem) {
+  .wrap { width: calc(100% - 2rem); }
+  section { padding-block: 3rem; }
+  h1 br { display: none; }
+  nav { width: 100%; margin-left: 0; }
+  .actions .button { flex: 1 1 100%; justify-content: center; }
+  .facts { grid-template-columns: minmax(0, 1fr); gap: 1.75rem; }
+  .flow { grid-template-columns: minmax(0, 1fr); }
+  .flow li { padding: 0 0 1.5rem 1.75rem; }
+  .flow li::before { top: .375rem; }
+  .flow li:not(:last-child)::after { top: 1.125rem; bottom: -.375rem; left: .3125rem; right: auto; width: 2px; height: auto; }
+  .flow li:last-child { padding-bottom: 0; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <span class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 31C9 24 4 19.500 4 14a12 12 0 0 1 24 0c0 5.500-5 10-12 17Z" fill="#e8472f"/><path d="M16 10c-1-3-3.500-4-6-3.500 1 2.500 3 4 6 3.500 3 .5 5-1 6-3.500C19.500 6 17 7 16 10Z" fill="#a9c48a"/></svg>
+      Tomato Live
+    </span>
+    <span class="version">v{{version}}</span>
+    <nav aria-label="Links">
+      <a href="/docs">Docs</a>
+      <a href="/docs/json">OpenAPI</a>
+      <a href="https://github.com/syed07-hussaini/tomato-live">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap hero">
+    <div>
+      <h1>One order, one rider, <br>tracked live.</h1>
+      <p class="lead">Tomato Live is the backend of a food delivery service. It takes orders and payments, offers each order to the nearest free rider, and lets the customer follow the rider live.</p>
+      <div class="actions">
+        <a class="button main" href="/docs">Open API docs</a>
+        <a class="button" href="/docs/json">OpenAPI specification</a>
+      </div>
+    </div>
+
+    <div class="status">
+      <h2>Backend status</h2>
+      <p id="summary" aria-live="polite">Checking the backend.</p>
+      <ul class="parts">
+        <li><span><b>API</b><small>Answers every request</small></span><span class="state" id="api">Checking</span></li>
+        <li><span><b>PostgreSQL</b><small>Orders, offers and payments</small></span><span class="state" id="postgres">Checking</span></li>
+        <li><span><b>Redis</b><small>Rider locations and queue</small></span><span class="state" id="redis">Checking</span></li>
+        <li><span><b>Worker</b><small>Finds riders for orders</small></span><span class="state" id="worker">Checking</span></li>
+      </ul>
+      <noscript><p class="checked">Live status needs JavaScript. The raw answer is at /health.</p></noscript>
+      <div class="checked"><span id="checked">Not checked yet</span><button type="button" id="again">Check now</button></div>
+    </div>
+  </div>
+
+  <section>
+    <div class="wrap">
+      <h2>How an order moves</h2>
+      <p class="note">Each step is allowed only after the one before it, and only for the right person.</p>
+      <ol class="flow">
+        <li><code>PLACED</code><p>The customer orders and pays</p></li>
+        <li><code>ACCEPTED</code><p>The restaurant accepts the paid order</p></li>
+        <li><code>READY</code><p>The food is ready and a rider is found</p></li>
+        <li><code>PICKED_UP</code><p>The rider has the food</p></li>
+        <li><code>DELIVERED</code><p>The customer has it</p></li>
+      </ol>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>What the backend takes care of</h2>
+      <div class="facts">
+        <div><h3>One rider per order</h3><p>A rider has 30 seconds to accept. Database locks and rules keep an order from ever going to two riders.</p></div>
+        <div><h3>No duplicate orders</h3><p>Sending the same order twice with the same idempotency key returns the first one.</p></div>
+        <div><h3>Payments that can be trusted</h3><p>Payment messages are signed. Forged and old ones are refused, and a repeated one counts once.</p></div>
+        <div><h3>Live tracking</h3><p>Status, rider location and arrival time reach the customer over Server-Sent Events.</p></div>
+        <div><h3>Support answers from real data</h3><p>Gemini picks from approved sentences, and the server fills in the facts of the order.</p></div>
+        <div><h3>Ready for a rush</h3><p>Two orders can share one trip. When riders are short, distance and waiting time decide which order goes first.</p></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap"><span>Node, TypeScript, Fastify, PostgreSQL and Redis</span><a href="https://github.com/syed07-hussaini/tomato-live#test-logins">Test logins and setup guide</a></div>
+</footer>
+
+<script>
+const REFRESH_MS = 15000;
+const GIVE_UP_MS = 8000;
+const PARTS = ['postgres', 'redis', 'worker'];
+const WORDS = { up: 'Up', down: 'Down', unknown: 'Unknown' };
+const el = (id) => document.getElementById(id);
+let timer, busy = false;
+
+function show(id, state, word = WORDS[state]) {
+  el(id).dataset.state = state;
+  el(id).textContent = word;
+}
+// Only a real change is written, so screen readers are not told the same thing every 15 seconds.
+function summary(text) {
+  if (el('summary').textContent !== text) el('summary').textContent = text;
+}
+
+async function check() {
+  if (busy) return;
+  busy = true;
+  clearTimeout(timer);
+  const started = performance.now();
+  try {
+    const res = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(GIVE_UP_MS) });
+    const health = await res.json(); // also a 503 says which part is down
+    if (!PARTS.every((p) => health[p] === 'up' || health[p] === 'down')) throw new Error('Not a health answer');
+    if (health.redis === 'down') health.worker = 'unknown'; // the worker reports through Redis
+    const ms = Math.round(performance.now() - started);
+    show('api', 'up');
+    for (const p of PARTS) show(p, health[p]);
+    const down = PARTS.filter((p) => health[p] === 'down').length;
+    summary(down ? `${down} of 4 parts ${down === 1 ? 'is' : 'are'} down.` : 'All four parts are up.');
+    el('checked').textContent = `Checked ${new Date().toLocaleTimeString()}, answered in ${ms} ms`;
+  } catch (err) {
+    const slow = err.name === 'TimeoutError'; // it may still be working, so this is not called down
+    show('api', slow ? 'unknown' : 'down', slow ? 'No answer yet' : 'Unreachable');
+    for (const p of PARTS) show(p, 'unknown');
+    summary(slow ? 'The status check took too long, so nothing is known right now.' : 'The API could not be reached, so the other parts are unknown.');
+    el('checked').textContent = `Tried ${new Date().toLocaleTimeString()}, no answer`;
+  }
+  busy = false;
+  if (!document.hidden) timer = setTimeout(check, REFRESH_MS);
+}
+
+el('again').addEventListener('click', check);
+document.addEventListener('visibilitychange', () => (document.hidden ? clearTimeout(timer) : check()));
+check();
+</script>
+</body>
+</html>

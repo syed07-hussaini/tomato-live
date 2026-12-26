@@ -82,6 +82,7 @@ One Docker image runs as two processes. [ARCHITECTURE.md](ARCHITECTURE.md) shows
 | `src/gemini.ts` | The only file that talks to Google: time limit, retry, circuit breaker |
 | `src/delays.ts` | Why an order is late, and the ops report |
 | `src/routes/` | HTTP routes and their schemas |
+| `src/landing.html` | The page at `/`: links and live status from `/health` |
 | `src/db.ts` | Postgres pool and `withTransaction` |
 | `src/redis.ts` | Redis connection |
 | `src/health.ts` | Health check and worker heartbeat |

@@ -7,12 +7,14 @@ import {
   type ZodTypeProvider,
 } from 'fastify-type-provider-zod';
 import { z } from 'zod';
+import pkg from '../package.json' with { type: 'json' };
 import { config } from './config.ts';
 import { AppError } from './errors.ts';
 import { checkHealth } from './health.ts';
 import { authRoutes } from './routes/auth.ts';
 import { createGemini, type Gemini } from './gemini.ts';
 import { evalRoutes } from './routes/eval.ts';
+import { landingRoutes } from './routes/landing.ts';
 import { orderRoutes } from './routes/orders.ts';
 import { paymentRoutes } from './routes/payments.ts';
 import { riderRoutes } from './routes/riders.ts';
@@ -54,14 +56,13 @@ export async function buildApp({ logger = true, gemini = geminiFromConfig() }: {
   });
   await app.register(swagger, {
     openapi: {
-      info: { title: 'Tomato Live', description: 'Order dispatch and live tracking', version: '0.1.0' },
+      info: { title: 'Tomato Live', description: 'Order dispatch and live tracking', version: pkg.version },
       components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } } },
     },
     transform: jsonSchemaTransform,
   });
   await app.register(swaggerUi, { routePrefix: '/docs' });
-  // Someone who opens the bare link in a browser sees the docs instead of a 404.
-  app.get('/', { schema: { hide: true } }, (_req, reply) => reply.redirect('/docs'));
+  await app.register(landingRoutes, { version: pkg.version });
 
   const state = z.enum(['up', 'down']);
   const health = z.object({ postgres: state, redis: state, worker: state });
