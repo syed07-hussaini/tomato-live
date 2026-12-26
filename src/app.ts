@@ -60,6 +60,8 @@ export async function buildApp({ logger = true, gemini = geminiFromConfig() }: {
     transform: jsonSchemaTransform,
   });
   await app.register(swaggerUi, { routePrefix: '/docs' });
+  // Someone who opens the bare link in a browser sees the docs instead of a 404.
+  app.get('/', { schema: { hide: true } }, (_req, reply) => reply.redirect('/docs'));
 
   const state = z.enum(['up', 'down']);
   const health = z.object({ postgres: state, redis: state, worker: state });
